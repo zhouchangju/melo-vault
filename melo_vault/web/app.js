@@ -30,14 +30,16 @@ let reportPending = null;
 let stateAvailable = false;
 let pageHidden = false;
 const blankHome = () => ({ tracks: 0, playable: 0, mixes: [], items: [] });
-const homeProposal = (items) => ({ title: "可以播放", items, warnings: [], scene: "" });
+const pageSize = 100;
+const homeProposal = (items, offset = 0) => ({ title: "可以播放", items, offset, warnings: [], scene: "" });
 const panes = { library: "catalog", saved: "saved", queue: "queue-panel" };
 const busyWork = new Set();
 const preferenceStates = new Map();
 const feedbackWrites = new Set();
 let preferenceContext = null;
 let home = blankHome();
-let proposal = homeProposal([]);
+let catalogProposal = homeProposal([]);
+let proposal = catalogProposal;
 let libraryProposal = proposal;
 let pane = "library";
 let navigation = 0;
@@ -159,7 +161,7 @@ function showLogin(message = "") {
     reportPending = null;
     stateAvailable = false;
     home = blankHome();
-    proposal = libraryProposal = homeProposal([]);
+    proposal = libraryProposal = catalogProposal = homeProposal([]);
     preferenceStates.clear();
     offerProposal(null);
     feedbackWrites.clear();
@@ -477,6 +479,7 @@ function setPane(next) {
   pane = next;
   byId("sections").dataset.pane = pane;
   byId("play-all").hidden = pane !== "library";
+  renderPages();
   for (const [name, id] of Object.entries(panes)) {
     const active = name === pane;
     const view = byId(name + "-view");
@@ -554,7 +557,7 @@ function openProposal(next) {
 
 function restoreCatalog() {
   supersedeSelection();
-  const previous = proposal.query?.nextView === "saved" ? libraryProposal : homeProposal(home.items);
+  const previous = proposal.query?.nextView === "saved" ? libraryProposal : catalogProposal;
   libraryProposal = previous;
   showProposal(previous);
   changePane("library");
@@ -593,19 +596,102 @@ function renderHome() {
   byId("catalog-count").textContent = `${home.playable} 首可播 / ${home.tracks} 首收录`;
 }
 
-function receiveHome(data) {
+function receiveHome(data, page = { items: data.items, offset: 0 }) {
   home = data;
   renderHome();
-  if (!libraryProposal.query) libraryProposal = homeProposal(home.items);
-  if (!proposal.query) proposal = libraryProposal;
-  renderResults();
+  replaceCatalog(page);
 }
+
+function replaceCatalog({ items, offset }) {
+  const moved = !proposal.query && proposal.offset !== offset;
+  catalogProposal = homeProposal(items, offset);
+  if (!libraryProposal.query) libraryProposal = catalogProposal;
+  if (!proposal.query) proposal = catalogProposal;
+  renderResults();
+  if (moved) {
+    byId("library-view").scrollTop = 0;
+    if (pane !== "library") paneScroll.delete("library");
+  }
+}
+
+function renderPages() {
+  const pages = byId("pages");
+  const show = signedIn && pane === "library" && !proposal.query && home.playable > pageSize;
+  pages.hidden = !show;
+  const playAll = byId("play-all");
+  const label = show ? "播放本页" : "播放全部";
+  if (playAll.getAttribute("aria-label") !== label) {
+    playAll.lastChild.textContent = label;
+    playAll.setAttribute("aria-label", label);
+  }
+  if (!show) return;
+  const { offset, items } = catalogProposal;
+  const busy = catalogLoading || selectionPending?.offset !== undefined;
+  pages.setAttribute("aria-busy", busy);
+  const count = byId("page-count");
+  const range = `${offset + 1}–${offset + items.length} / ${home.playable}`;
+  if (count.textContent !== range) count.textContent = range;
+  byId("page-prev").disabled = busy || offset === 0;
+  byId("page-next").disabled = busy || offset + items.length >= home.playable;
+}
+
+async function requestCatalogPage(offset) {
+  const body = { playable_only: true, limit: pageSize, offset };
+  const page = await request("/api/mix", body);
+  return offset > 0 && offset >= page.total ? request("/api/mix", { ...body, offset: 0 }) : page;
+}
+
+async function changeCatalogPage(direction) {
+  const offset = catalogProposal.offset + direction * pageSize;
+  if (!signedIn || pane !== "library" || proposal.query || catalogLoading
+      || selectionPending?.offset !== undefined || offset < 0 || offset >= home.playable) return;
+  supersedeSelection();
+  const number = selectionRequest;
+  const currentSession = session;
+  const activeNavigation = navigation;
+  const trigger = byId(direction < 0 ? "page-prev" : "page-next");
+  const restoreFocus = document.activeElement === trigger;
+  const work = { offset };
+  selectionPending = work;
+  setBusy(work, true);
+  renderPages();
+  try {
+    const page = await requestCatalogPage(offset);
+    if (currentSession !== session || number !== selectionRequest || navigation !== activeNavigation) return;
+    home.tracks = page.tracks;
+    home.playable = page.total;
+    if (page.offset === 0) home.items = page.items;
+    renderHome();
+    replaceCatalog(page);
+  } catch (error) {
+    if (currentSession === session && number === selectionRequest && navigation === activeNavigation) {
+      notice("library-status", error.message);
+    }
+  } finally {
+    setBusy(work, false);
+    if (currentSession === session && number === selectionRequest) {
+      selectionPending = null;
+      renderPages();
+      const focusLost = document.activeElement === document.body
+        || (document.activeElement === trigger && trigger.disabled);
+      if (restoreFocus && navigation === activeNavigation && focusLost) {
+        const fallback = byId(direction < 0 ? "page-next" : "page-prev");
+        const focus = byId("pages").hidden ? byId("catalog") : trigger.disabled ? fallback : trigger;
+        focus.focus({ preventScroll: true });
+      }
+    }
+  }
+}
+
+byId("page-prev").addEventListener("click", () => changeCatalogPage(-1));
+byId("page-next").addEventListener("click", () => changeCatalogPage(1));
 
 let resultRows = [];
 let resultControls = null;
 
 function renderResults() {
   const preview = !!proposal.query;
+  renderPages();
   const back = byId("restore-catalog");
   back.textContent = proposal.query?.nextView === "saved" && libraryProposal.query ? "返回上次选歌" : "返回曲库";
   byId("proposal-head").hidden = !preview;
@@ -623,9 +709,6 @@ function renderResults() {
     .filter((warning) => !/^\d+ 首当前没有可用音源$/.test(warning))
     .map((warning) => warning === "本次候选没有该场景的适配证据，排序参考已有个人偏好"
       ? "这批歌缺少场景线索，先按平时的偏好排序。" : warning);
-  if (!preview && home.playable > proposal.items.length) {
-    warnings.push(`已显示前 ${proposal.items.length} 首可播曲目，可用上方选歌筛选更多。`);
-  }
   byId("warnings").replaceChildren(...warnings.map((warning) => element("li", "", warning)));
   byId("warnings").hidden = warnings.length === 0;
   notice("empty", proposal.items.length ? ""
@@ -641,10 +724,12 @@ function renderResults() {
     const entry = previous.get(signature) || resultRow(item, proposal.scene, signature);
     previous.delete(signature);
     entry.index = index;
-    if (rows.children[index] !== entry.row) rows.insertBefore(entry.row, rows.children[index] || null);
     return entry;
   });
   for (const { row } of previous.values()) row.remove();
+  for (const { row, index } of resultRows) {
+    if (rows.children[index] !== row) rows.insertBefore(row, rows.children[index] || null);
+  }
   resultControls = null;
   renderFeedback();
   renderPlayer();
@@ -914,6 +999,7 @@ async function selectMix({ body, title, nextView, originalSpec }, successMessage
     closePanel("save-toggle", "save-form");
   }
   updateSaveButton();
+  renderPages();
   try {
     notice("library-status");
     const data = await request("/api/mix", body);
@@ -1010,6 +1096,8 @@ byId("save-form").addEventListener("submit", async (event) => {
 byId("sync").addEventListener("click", async () => {
   if (!signedIn || catalogLoading) return;
   catalogLoading = true;
+  if (selectionPending?.offset !== undefined) supersedeSelection();
+  renderPages();
   byId("sync").disabled = true;
   byId("sync").setAttribute("aria-busy", "true");
   const currentSession = session;
@@ -1021,7 +1109,22 @@ byId("sync").addEventListener("click", async () => {
   try {
     const data = await request("/api/sync", {});
     if (currentSession !== session) return;
-    receiveHome(namesVersion === savedVersion ? data : { ...data, mixes: home.mixes });
+    const lastOffset = Math.max(0, Math.ceil(data.playable / pageSize) - 1) * pageSize;
+    const offset = Math.min(catalogProposal.offset, lastOffset);
+    let page;
+    try {
+      if (offset) page = await requestCatalogPage(offset);
+    } finally {
+      if (currentSession === session) {
+        if (page) {
+          data.tracks = page.tracks;
+          data.playable = page.total;
+          if (page.offset === 0) data.items = page.items;
+        }
+        receiveHome(namesVersion === savedVersion ? data : { ...data, mixes: home.mixes }, page);
+      }
+    }
+    if (currentSession !== session) return;
     if (revision !== selectionRequest || selectionPending) return;
     if (proposal.query) await selectMix(proposal.query, "曲库已同步，选歌结果已更新。", false);
     else notice("library-status", "曲库已同步。", 2400);
@@ -1031,6 +1134,7 @@ byId("sync").addEventListener("click", async () => {
     setBusy(work, false);
     if (currentSession === session) {
       catalogLoading = false;
+      renderPages();
       byId("sync").disabled = false;
       byId("sync").removeAttribute("aria-busy");
     }

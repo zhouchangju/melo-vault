@@ -75,28 +75,70 @@ class ReactionsTest(unittest.TestCase):
         return result
 
     def test_home_and_sync_match_the_direct_playable_roster(self):
+        fixture_ids = [f"fixture-{i:03}" for i in range(754)]
         with closing(db.connect(self.home)) as conn:
             catalog.sync_tracks(
                 conn,
                 self.upstream.server_key,
                 [
-                    {"id": f"fixture-{i:03}", "title": f"Recording {i}"}
-                    for i in range(102)
-                ],
+                    {"id": nav_id, "title": f"Recording {nav_id}"}
+                    for nav_id in fixture_ids
+                ] + [{"id": "missing", "title": "Unavailable", "missing": True}],
             )
         status, _, home = self.request("GET", "/api/home", token=self.token)
         self.assertEqual(status, 200)
-        self.assertEqual(home["playable"], 103)
+        self.assertEqual(home["playable"], 755)
         self.assertEqual(len(home["items"]), 100)
-        self.assertEqual(
-            home["items"],
-            self.post("mix", {"playable_only": True, "limit": 100})[2]["items"],
-        )
         self.assertEqual(self.post("sync", {})[2], home)
+        roster = {"playable_only": True, "limit": 100}
+        self.assertEqual(
+            self.post("mix", roster)[2], self.post("mix", roster | {"offset": 0})[2]
+        )
+        paged_ids = []
+        for offset in (*range(0, 755, 100), 755, 800):
+            with self.subTest(offset=offset):
+                status, _, page = self.post("mix", roster | {"offset": offset})
+                self.assertEqual(status, 200)
+                self.assertEqual(page["offset"], offset)
+                self.assertEqual(page["total"], 755)
+                self.assertEqual(page["tracks"], home["tracks"])
+                length = max(0, min(100, 755 - offset))
+                self.assertEqual(page["playable_count"], length)
+                self.assertEqual(len(page["items"]), length)
+                if offset == 0:
+                    self.assertEqual(page["items"], home["items"])
+                self.assertTrue(all(item["playable"] for item in page["items"]))
+                paged_ids.extend(item["nav_id"] for item in page["items"])
+        self.assertCountEqual(paged_ids, ["own", *fixture_ids])
         keys = [item["key"] for item in home["items"]]
         self.assertEqual(
             self.states(keys), {key: {"global": [], "scene": []} for key in keys}
         )
+
+    def test_direct_playable_paging_with_an_empty_current_library(self):
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(
+                conn, self.upstream.server_key,
+                [{"id": "own", "title": "Own recording", "missing": True}],
+            )
+        status, _, page = self.post("mix", {"playable_only": True, "offset": 0})
+        self.assertEqual(status, 200)
+        self.assertEqual(page, {
+            "items": [], "warnings": [], "scene": "", "playable_count": 0,
+            "offset": 0, "total": 0, "tracks": 3,
+        })
+
+    def test_offset_requires_a_nonnegative_integer_in_direct_playable_mode(self):
+        for invalid in (-1, True, "0", 0.5, None):
+            with self.subTest(offset=invalid):
+                status, _, _ = self.post("mix", {"playable_only": True, "offset": invalid})
+                self.assertEqual(status, 400)
+        for source in ({"text": "来点轻松的歌"}, {"name": "已保存"}, {"spec": {}}):
+            with self.subTest(source=source):
+                status, _, _ = self.post("mix", source | {"playable_only": True, "offset": 0})
+                self.assertEqual(status, 400)
+        self.assertEqual(self.post("mix", {"offset": 0})[0], 400)
+        self.assertEqual(self.post("mix", {"playable_only": False, "offset": 0})[0], 400)
 
     def test_explicit_preferences_replay_and_remove_only_the_requested_action(self):
         key = self.keys["own"]

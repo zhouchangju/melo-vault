@@ -432,19 +432,32 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _mix(self, conn, body):
         source = body.keys() & {"text", "name", "spec"}
-        if len(source) > 1 or body.keys() - {"text", "name", "spec", "limit", "playable_only"}:
+        if len(source) > 1 or body.keys() - {"text", "name", "spec", "limit", "playable_only", "offset"}:
             raise RequestError(400, "请选择一种选歌条件")
         limit = integer(body, "limit", 1, _PLAYABLE_LIMIT, default=_PLAYABLE_LIMIT if source else 20)
         playable_only = boolean(body, "playable_only", default=False)
         if not (source or playable_only):
             raise RequestError(400, "请输入选歌条件或选择已保存的规则")
+        if source and "offset" in body:
+            raise RequestError(400, "仅列出可播曲目时可指定分页偏移")
+        offset = integer(body, "offset", default=0)
         with db.transaction(conn, write=False):
             client = self.server.client
             tracks = catalog.tracks(conn, server_key=client.server_key if client else "")
             rows = self._catalog(conn, tracks=tracks)
             if not source:
-                items = [row for row in rows.values() if row["playable"]][:limit]
-                return {"items": items, "warnings": [], "scene": "", "playable_count": len(items)}
+                end = offset + limit
+                items = []
+                total = 0
+                for row in rows.values():
+                    if row["playable"]:
+                        if offset <= total < end:
+                            items.append(row)
+                        total += 1
+                return {
+                    "items": items, "warnings": [], "scene": "", "playable_count": len(items),
+                    "offset": offset, "total": total, "tracks": len(rows),
+                }
             return self._rule_mix(conn, body, tracks, rows, limit, playable_only)
 
     def _rule_mix(self, conn, body, tracks, rows, limit, playable_only):

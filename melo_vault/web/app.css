@@ -63,7 +63,7 @@ button {
   border: 0;
   border-radius: 12px;
   background: transparent;
-  transition: transform 220ms var(--bounce), background-color var(--enter) var(--ease), color var(--enter) var(--ease), opacity 120ms ease;
+  transition: transform 220ms var(--bounce), opacity 120ms ease;
 }
 
 :where(button, input, summary, a):focus-visible {
@@ -635,6 +635,21 @@ body[data-screen="checking"] #login-help { display: none; }
 .play-all .icon { width: 17px; height: 17px; }
 .pane { min-width: 0; min-height: 0; }
 .pane:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+
+#pages {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+#pages .icon { width: 16px; height: 16px; }
+#page-prev .icon { rotate: 90deg; }
+#page-next .icon { rotate: -90deg; }
 
 #selection > .notice { margin-inline: 5px; }
 #selection > .notice[data-toast="true"] {

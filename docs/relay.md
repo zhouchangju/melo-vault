@@ -19,7 +19,7 @@ JellyBox 负责日常播放和离线。这个页面只在同一个用户的浏�
 | POST /api/login | password | {"ok":true} |
 | POST /api/logout | {} | {"ok":true} |
 | GET /api/home | 无 | {"tracks":整数,"playable":整数,"mixes":["歌单名"],"items":[可播放条目，最多 100 首]} |
-| POST /api/mix | text、name、spec 三选一。传 playable_only=true 时按当前账号的可播曲目重选。limit 最高 100 且不突破规则上限。只传 playable_only=true 时默认列出 20 首 | items、warnings、scene、playable_count。使用规则时另含解析后的 spec 和 can_rerank |
+| POST /api/mix | text、name、spec 三选一。传 playable_only=true 时按当前账号的可播曲目重选。limit 最高 100 且不突破规则上限。省略选歌条件并传 playable_only=true 可直接列出当前曲库的可播曲目，limit 默认 20，offset 默认 0 且须为非负整数 | items、warnings、scene、playable_count。直接列出可播曲目时另含偏移 offset、收录总数 tracks 和全部可播数 total，offset 大于或等于 total 时 items 为空。使用规则时另含解析后的 spec 和 can_rerank |
 | POST /api/mixes/save | name、spec，使用上次预览返回的规则 | name、spec、mixes。仅保存本地规则，同名返回 409 |
 | POST /api/preferences | keys 含最多 100 个当前曲库的曲目键。scene 是场景名或空字符串 | {"states":{"曲目键":{"global":["like"],"scene":["fit"]}}} |
 | POST /api/feedback | key、action，可选 scene、days、note。动作 like、dislike、avoid、fit、snooze、reset。除 reset 外可传布尔值 enabled | 省略 enabled 时返回 {"ok":true}。传入时返回 {"ok":true,"removed":布尔值} |

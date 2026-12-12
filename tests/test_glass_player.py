@@ -253,3 +253,89 @@ class GlassPlayerTest(BrowserFixture):
         expect(page.locator("#sync")).to_be_enabled()
         expect(page.locator("#results .result")).to_have_count(5)
         self.assertFalse(self.errors)
+
+    def add_catalog_pages(self):
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, Upstream.server_key, [
+                {"id": str(i), "title": "新曲 " + str(i), "duration": 90}
+                for i in range(100, 755)
+            ])
+
+    def test_paging_reaches_all_755_songs_and_keeps_the_playing_queue(self):
+        from playwright.sync_api import expect
+
+        self.add_catalog_pages()
+        page = self.page(self.chromium, tracks=100)
+        page.set_viewport_size({"width": 390, "height": 844})
+        expect(page.locator("#pages")).to_be_visible()
+        expect(page.locator("#page-prev")).to_be_disabled()
+        page.click("#play-all")
+        self.playing(page)
+        state = page.request.get(self.url + "api/state").json()
+        keys = []
+        for index in range(8):
+            if index:
+                with page.expect_response("**/api/mix") as response:
+                    page.click("#page-next")
+                self.assertTrue(response.value.ok)
+            expect(page.locator("#page-count")).to_contain_text("755")
+            page.wait_for_function("""first =>
+                document.querySelector('#page-count').textContent.trim().startsWith(first)
+            """, arg=str(index * 100 + 1))
+            expect(page.locator("#results .result")).to_have_count(55 if index == 7 else 100)
+            keys.extend(page.locator("#results .result").evaluate_all("rows => rows.map(row => row.dataset.key)"))
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        self.assertEqual(len(set(keys)), 755)
+        expect(page.locator("#page-next")).to_be_disabled()
+        page.fill("#request", "来三首")
+        page.click("#generate")
+        expect(page.locator("#results .result")).to_have_count(3)
+        expect(page.locator("#pages")).to_be_hidden()
+        page.click("#restore-catalog")
+        expect(page.locator("#results .result")).to_have_count(55)
+        self.assertEqual(page.locator("#results .result").last.get_attribute("data-key"), keys[-1])
+        page.click("#page-prev")
+        expect(page.locator("#results .result")).to_have_count(100)
+        after = page.request.get(self.url + "api/state").json()
+        self.assertEqual((state["epoch"], state["items"]), (after["epoch"], after["items"]))
+        self.assertFalse(page.locator("#audio").evaluate("audio => audio.paused"))
+        self.assertFalse(self.errors)
+
+    def test_late_catalog_page_cannot_replace_a_newer_mix(self):
+        from playwright.sync_api import expect
+
+        self.add_catalog_pages()
+        page = self.page(self.chromium, tracks=100)
+        held = []
+
+        def intercept(route):
+            if route.request.post_data_json.get("offset"):
+                held.append(route)
+            else:
+                route.continue_()
+
+        page.route("**/api/mix", intercept)
+        with page.expect_request("**/api/mix"):
+            page.click("#page-next")
+        page.fill("#request", "来三首")
+        page.click("#generate")
+        expect(page.locator("#results .result")).to_have_count(3)
+        held.pop().continue_()
+        wait_for(page, "() => document.body.dataset.busy !== 'true'")
+        expect(page.locator("#results .result")).to_have_count(3)
+        expect(page.locator("#pages")).to_be_hidden()
+        self.assertFalse(self.errors)
+
+    def test_paging_after_another_device_syncs_updates_both_counts(self):
+        from playwright.sync_api import expect
+
+        self.add_catalog_pages()
+        page = self.page(self.chromium, tracks=100)
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, Upstream.server_key, [
+                {"id": "another-track", "title": "更多收藏", "duration": 90}
+            ])
+        page.click("#page-next")
+        expect(page.locator("#page-count")).to_contain_text("756")
+        page.click("#device-trigger")
+        expect(page.locator("#catalog-count")).to_have_text("756 首可播 / 756 首收录")
