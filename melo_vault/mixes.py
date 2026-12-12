@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import audio_features, catalog, listening, organize
 from .db import transaction
-from .mix_rules import Cue, INSTRUMENTAL, feature_cue, scene_hint
+from .mix_rules import INSTRUMENTAL, Cue, feature_cue, scene_hint
 from .mix_spec import (
     ENERGY_LABELS,
     MixSpec,
@@ -496,10 +496,7 @@ def _score(item, spec, playlists, profile, now):
             add(-2.0, "按手工跳过反馈暂时降序")
 
     if spec.scene:
-        weight, reason = scene_hint(
-            spec.scene, item.tags, item.genres, item.historical_names,
-            scoped_annotation=any(row["scene"] for row in item.annotations),
-        )
+        weight, reason = scene_hint(spec.scene, item.tags, item.genres, item.historical_names)
         if weight:
             add(weight, reason)
             scene_evidence = True

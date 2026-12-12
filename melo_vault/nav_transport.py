@@ -182,7 +182,6 @@ class Client:
         connection_type = (
             http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
         )
-        # Pin localhost to a loopback address instead of consulting a resolver for HTTP.
         host = "127.0.0.1" if self._scheme == "http" and self._host == "localhost" else self._host
         connection = connection_type(host, self._port, timeout=self._timeout)
         try:

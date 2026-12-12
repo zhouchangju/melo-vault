@@ -21,9 +21,16 @@ description: 用 Melo Vault 本地曲库和 QQ 历史歌单理解中文音乐请
 - 只有用户表达了偏好才写入反馈。先确认曲目键和适用范围，再用 `melo feedback KEY fit --scene 备考`、`melo feedback KEY avoid --scene 备考` 或其他明确动作。下次从同场景 `context` 重读反馈并重排。一次选中、一次跳过记录或一条 AI 理由都不能当作用户好恶。
 - QQ 历史只读取已有本地快照。Navidrome 的外部写入只走 `curate` 或 `refresh` 的 `--apply`。曲库、反馈、配置和音频留在本地工作范围内。选曲直接使用当前 Codex 推理，无需付费接口。
 
+## 分类、缺音源和播放
+
+- 用户要求整理或寻找新歌时，先用 `melo --json classify --unclassified --limit 30` 查缺少依据的记录。用 `melo --json classify --tag 标签` 检查已有分组。分类可以用 `labels` 或 `exclude_labels` 保存为选歌规则。手工标签、历史来源和模型建议要分开陈述。
+- 如需补充 AI 分类，用 `{"items":[{"key":"qq:example","labels":[{"tag":"通勤","confidence":0.65,"reason":"有通勤收藏记录"}]}]}` 的格式写入私有临时文件。每批最多 250 项。先运行 `melo suggestions import PATH`。用户授权采纳后加 `--apply`，被撤回的建议不要重复应用。不能用 `annotate` 将推测写成手工事实。
+- 对未匹配的 QQ 曲目保留版本。只有用户请求打开时才给出官方详情链接，使用原始字母数字 MID 拼入 `https://i2.y.qq.com/a/song/{MID}`。不自动请求链接，不把详情页当作可播音频。缺文件时把可播放曲目与候选分开列出。匹配冲突先用 `melo match report` 和 `melo show KEY` 核对。
+- 启动和接力问题先运行 `melo doctor`。需要时用 `melo up`。用户要求打开页面时才加 `--open`。不要打印口令或读取配置里的秘密。仅在用户要求复制口令时运行对应的 `--copy-password` 命令。
+
 ## 合成案例
 
-用户说「用以前备考时收藏的歌做一份复习歌单，熟悉的放前面，别用我说过太抢注意力的歌」。先核对历史歌单 ID。若 ID 为合成的 `mock-study`，可把 `{"include_history":["id:mock-study"],"limit":100}` 保存到本地 `study.json`。用 `melo --json context --scene 备考 --spec study.json --limit 30` 读候选。若曲库确实返回下列合成键，选曲文件可以是：
+用户说「用以前备考时收藏的歌做一份复习歌单，熟悉的放前面，别用我说过太抢注意力的歌」。先核对历史歌单 ID。若 ID 为合成的 `mock-study`，可把 `{"include_history":["id:mock-study"],"limit":100}` 保存到本地 `study.json`。用 `melo --json context --scene 备考 --spec study.json --limit 30` 读候选。下面的示例使用两条合成录音。
 
 ```json
 {

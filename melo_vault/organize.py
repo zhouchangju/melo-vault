@@ -12,8 +12,6 @@ from pathlib import Path
 from . import audio_features, catalog, db
 from .mix_spec import normalize
 
-
-# A playlist category describes the collection, not the recording's acoustic properties.
 _PLAYLIST_CATEGORIES = {
     "language": {
         "中文": ("中文歌", "中文歌曲"),
@@ -54,11 +52,17 @@ _PLAYLIST_CATEGORIES = {
         "动感": (),
         "力量": (),
         "轻声": (),
+        "治愈": ("治愈系",),
+        "伤感": ("忧伤",),
+        "激昂": (),
+        "甜美": (),
     },
     "theme": {
         "经典": ("经典老歌", "经典金曲", "金曲"),
         "动漫": ("动画", "动漫歌曲"),
         "游戏": ("游戏音乐", "游戏原声"),
+        "爱情": ("情歌",),
+        "影视": ("影视金曲",),
     },
     "activity": {
         "学习": ("备考", "toefl", "toefl进行曲", "omscs", "study"),
@@ -90,7 +94,7 @@ _NOISE = {
 _ERA = re.compile(r"(?:((?:19|20)\d0|\d0)(?:s|年代)|(\d{2})后)")
 _YEAR = re.compile(r"((?:19|20)\d{2})(年度?)?\s*(.*)")
 _YEAR_SUFFIXES = {"精选", "金曲", "老歌", "怀旧", "经典", "收藏", "回顾", "歌单"}
-_AI_PREFIX = re.compile(r"^(?:ai\s*[·・:：]\s*)+", re.I)
+_AI_PREFIX = re.compile(r"^(?:ai\s*[·・:：]\s*)+", re.IGNORECASE)
 _CATEGORY_SEPARATOR = re.compile(r"\s*[与和·・/|]\s*")
 _EXCLUDED_PREFIX = re.compile(r"^(?:todo\b|(?:待整理|待分类|待处理)\s*[:：-]|(?:不是|并非|不要|排除|不含))")
 
@@ -211,17 +215,17 @@ def _track_index(tracks):
 
 
 def _suggestion_text(value, length):
-    if not isinstance(value, str):
-        raise ValueError("建议字段需要文本")
+    if not isinstance(value, str) or not value.isprintable():
+        raise ValueError("建议字段需要可打印文本")
     value = value.strip()
-    if not value or len(value) > length or not value.isprintable():
+    if not value or len(value) > length:
         raise ValueError(f"建议字段需要 1 至 {length} 个可打印字符")
     return value
 
 
 def _read_suggestions(path):
     try:
-        fd = os.open(path.expanduser(), os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(path.expanduser(), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 raise ValueError
@@ -326,7 +330,6 @@ def dismiss_suggestion(conn, key, tag):
 
 def classify_command(args, conn):
     from . import mixes
-    from .mix_spec import MixSpec
 
     if not 1 <= args.limit <= 100 or args.offset < 0:
         raise ValueError("分类分页需要非负偏移和 1 至 100 首曲目")
@@ -372,15 +375,25 @@ def classify_command(args, conn):
 
 
 def render_classification(result):
+    groups = {
+        "language": "语言", "region": "地域", "style": "风格", "theme": "主题",
+        "activity": "场景", "mood": "情绪", "era": "年代", "dynamics": "音量变化",
+        "manual": "手工标签", "suggestion": "AI 建议",
+    }
+    sources = {
+        "manual": "手工", "ai": "AI 建议", "audio": "音频分析", "genre": "文件流派",
+        "playlist_current": "当前歌单", "playlist_history": "历史歌单",
+    }
     lines = [f"曲目 {result['total']} 首 · 已分类 {result['classified']} · 未分类 {result['unclassified']}"]
     for group, counts in result["groups"].items():
-        lines.append(f"{group}  " + "、".join(f"{tag} ({count})" for tag, count in counts.items()))
+        lines.append(f"{groups.get(group, group)}  " + "、".join(f"{tag} ({count})" for tag, count in counts.items()))
     lines.append(f"符合条件 {result['matched']} 首")
     for item in result["items"]:
         lines.append(f"{item['key']}  {item['title']}  {' / '.join(item['artists'])}")
         for row in item["labels"]:
             detail = " · " + "、".join(row["playlists"]) if "playlists" in row else ""
-            lines.append(f"  {row['tag']} [{row['source']} {row['confidence']:g}] {row['reason']}{detail}")
+            source = sources.get(row["source"], row["source"])
+            lines.append(f"  {row['tag']} [{source} {row['confidence']:g}] {row['reason']}{detail}")
     if result["next_offset"] is not None:
         lines.append(f"下一页 --offset {result['next_offset']}")
     return "\n".join(lines)

@@ -47,9 +47,9 @@ def historical_hint(names, words):
     return None
 
 
-def scene_hint(scene, tags, genres, names, *, scoped_annotation):
+def scene_hint(scene, tags, genres, names):
     words = set(SCENES.get(scene, (scene,))) | {scene}
-    if words & tags or scoped_annotation:
+    if words & tags:
         return 3.0, "手工场景标注"
     related = words | _SCENE_TAGS.get(scene, set())
     if (tags | genres) & related:

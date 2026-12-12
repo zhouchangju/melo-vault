@@ -9,6 +9,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from threading import Thread
+from unittest.mock import patch
 
 from melo_vault import catalog, db, mixes, navidrome, relay
 from tests.test_catalog import playlist, snapshot, song
@@ -48,6 +49,7 @@ class BrowserPlaybackTest(unittest.TestCase):
             navidrome.sync(conn, navidrome.Client.from_home(self.home))
             mixes.save(conn, "复习", {"include_history": ["备考"]})
         server = self.enterContext(relay.RelayServer(self.home, 0))
+        self.reports = self.enterContext(patch.object(server.client, "call", wraps=server.client.call))
         self.url = f"http://127.0.0.1:{server.server_port}/"
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
@@ -167,4 +169,88 @@ class BrowserPlaybackTest(unittest.TestCase):
         self.assertEqual(navidrome.now_playing(client)["count"], 0)
         rows = client.call("search3", query="")["searchResult3"]["song"]
         self.assertEqual(sum(row.get("playCount", 0) for row in rows), 1)
+        self.assertEqual(self.errors, [])
+
+    def test_same_tab_sign_in_requires_claim_and_saves_new_progress(self):
+        page = self.page(self.chromium)
+        page.click("#play-all")
+        self.playing(page)
+        original = page.request.get(self.url + "api/state").json()
+        page.click("#logout")
+        page.locator("#login-form").wait_for(state="visible")
+        page.fill("#password", self.password)
+        page.click("#login")
+        page.locator("#claim").wait_for(state="visible")
+        self.assertTrue(page.evaluate("document.querySelector('#audio').paused"))
+        page.click("#claim")
+        self.playing(page)
+        claimed = page.request.get(self.url + "api/state").json()
+        self.assertNotEqual(original["owner"], claimed["owner"])
+        self.assertEqual(claimed["epoch"], original["epoch"] + 1)
+        page.click("#play")
+        wait_for(page, "async () => !(await (await fetch('/api/state')).json()).playing")
+        self.assertEqual(self.errors, [])
+
+    def test_shuffle_reorders_remaining_tracks_without_restarting(self):
+        page = self.page(self.chromium)
+        page.evaluate("""() => {
+            const random = crypto.getRandomValues.bind(crypto);
+            crypto.getRandomValues = (array) => array instanceof Uint32Array ? array.fill(0) : random(array);
+        }""")
+        with page.expect_response(lambda response: response.url.endswith("/api/transport")
+                                  and response.request.post_data_json.get("action") == "update"
+                                  and response.request.post_data_json["playing"]) as started:
+            page.click("#play-all")
+        self.assertEqual(started.value.status, 200)
+        self.playing(page)
+        original = page.request.get(self.url + "api/state").json()
+        page.click("#shuffle")
+        page.locator('#shuffle[aria-pressed="true"]').wait_for()
+        shuffled = page.request.get(self.url + "api/state").json()
+        self.assertEqual(shuffled["items"], [original["items"][0], *reversed(original["items"][1:])])
+        self.assertEqual(page.locator("#queue-list li").all_text_contents(), [
+            item["title"] + (" / " + "、".join(item["artists"]) if item["artists"] else "")
+            for item in shuffled["items"]
+        ])
+        before_end = [call.kwargs["state"] for call in self.reports.call_args_list if call.args == ("reportPlayback",)]
+        self.assertEqual([state for state in before_end if state in ("starting", "stopped")], ["starting"])
+        self.assertEqual(shuffled["epoch"], original["epoch"])
+        self.assertFalse(page.evaluate("document.querySelector('#audio').paused"))
+
+        page.eval_on_selector("#audio", "audio => { audio.currentTime = audio.duration - 0.2; }")
+        wait_for(page, """async () => (await (await fetch('/api/state')).json()).index === 1""")
+        self.playing(page)
+        events = [(call.kwargs["state"], call.kwargs["mediaId"]) for call in self.reports.call_args_list
+                  if call.args == ("reportPlayback",) and call.kwargs["state"] in ("starting", "stopped")]
+        self.assertEqual(events, [
+            ("starting", original["items"][0]["nav_id"]), ("stopped", original["items"][0]["nav_id"]),
+            ("starting", shuffled["items"][1]["nav_id"]),
+        ])
+        self.assertEqual(self.errors, [])
+
+    def test_natural_end_during_shuffle_is_saved_before_advance(self):
+        page = self.page(self.chromium)
+        page.click("#play-all")
+        self.playing(page)
+        original = page.request.get(self.url + "api/state").json()
+        ending_position = round(page.eval_on_selector("#audio", "audio => audio.duration") * 1000)
+        updates = []
+
+        def hold_reorder(route):
+            data = route.request.post_data_json
+            if data["action"] == "reorder":
+                page.eval_on_selector("#audio", "audio => { audio.currentTime = audio.duration - 0.2; }")
+                wait_for(page, "document.querySelector('#audio').ended")
+            if data["action"] == "update":
+                updates.append(data)
+            route.continue_()
+
+        page.route("**/api/transport", hold_reorder)
+        page.click("#shuffle")
+        wait_for(page, """async () => (await (await fetch('/api/state')).json()).index === 1""")
+        finished = next(update for update in updates if update.get("ended"))
+        advance = next(update for update in updates if update["index"] == 1)
+        self.assertEqual((finished["epoch"], finished["index"], finished["position_ms"], finished["playing"]),
+                         (original["epoch"], 0, ending_position, False))
+        self.assertLess(finished["seq"], advance["seq"])
         self.assertEqual(self.errors, [])

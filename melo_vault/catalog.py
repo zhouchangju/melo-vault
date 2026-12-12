@@ -18,6 +18,15 @@ from .db import transaction
 _SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _ACTIVE = ("auto", "confirm")
 _ACTIVE_SQL = "action IN ('auto', 'confirm')"
+_NAV_ID_HISTORY = """
+CREATE TABLE IF NOT EXISTS nav_id_history (
+    server_key TEXT NOT NULL,
+    nav_id TEXT NOT NULL,
+    nav_key TEXT NOT NULL REFERENCES nav_track,
+    recycled INTEGER NOT NULL CHECK (recycled IN (0, 1)),
+    PRIMARY KEY (server_key, nav_id)
+)
+"""
 
 
 class CatalogError(ValueError):
@@ -328,15 +337,45 @@ def _nav_fields(row) -> dict:
     return values
 
 
-def sync_tracks(conn: sqlite3.Connection, server_key: str, tracks: list[dict]) -> dict:
-    """Upsert a batch of OpenSubsonic getSong child objects for one backend."""
+def sync_tracks(
+    conn: sqlite3.Connection, server_key: str, tracks: list[dict], *, complete: bool = False,
+) -> dict:
+    """Upsert backend songs. A complete batch includes explicit marks for newly absent IDs."""
     if not _SAFE_ID.fullmatch(_text(server_key, "server_key")):
         raise CatalogError("server_key 需要无凭据的本地标识")
     rows = [_nav_fields(row) for row in _array(tracks, "tracks")]
     if len({row["nav_id"] for row in rows}) != len(rows):
         raise CatalogError("Navidrome 批次含重复曲目 ID")
     with transaction(conn):
+        conn.execute(_NAV_ID_HISTORY)
+        retired = {row[0] for row in conn.execute(
+            "SELECT nav_id FROM nav_id_history WHERE server_key = ?", (server_key,)
+        )}
+        known = {row["nav_id"]: row for row in conn.execute(
+            "SELECT * FROM nav_track WHERE server_key = ?", (server_key,)
+        )}
+        updates = {}
         for row in rows:
+            nav_id = row["nav_id"]
+            if nav_id in retired:
+                continue
+            previous = known.get(nav_id)
+            if row["missing"] and previous is not None:
+                conn.execute("UPDATE nav_track SET missing = 1 WHERE nav_key = ?", (previous["nav_key"],))
+                continue
+            if previous is not None and _recycled_id(previous, row):
+                conn.execute("UPDATE nav_track SET missing = 1 WHERE nav_key = ?", (previous["nav_key"],))
+                if complete:
+                    conn.execute(
+                        "INSERT INTO nav_id_history VALUES (?, ?, ?, 1)",
+                        (server_key, nav_id, previous["nav_key"]),
+                    )
+                continue
+            updates[nav_id] = row
+
+        if complete:
+            _rebind_exact_ids(conn, server_key, known, updates)
+        for row in updates.values():
             nav_key = "nav:" + _digest(_json([server_key, row["nav_id"]]))
             values = {"nav_key": nav_key, "server_key": server_key, "artists": "[]"} | row
             changes = ", ".join(f"{field} = excluded.{field}" for field in row if field != "nav_id")
@@ -374,6 +413,78 @@ def _review_signature(row) -> tuple[str, tuple[str, ...]]:
 
 def _album_key(row) -> str:
     return _normalized(row["album"] or "")
+
+
+def _recycled_id(previous, incoming) -> bool:
+    if not incoming.get("artists"):
+        return False
+    old_title, old_artists = _review_signature(previous)
+    new_title, new_artists = _review_signature(incoming)
+    return bool(
+        old_title != new_title and old_artists and new_artists
+        and set(old_artists).isdisjoint(new_artists)
+    )
+
+
+def _rebind_exact_ids(conn, server_key, known, updates) -> None:
+    """Keep the stable key when a census finds one exact recording under a fresh ID."""
+    old_groups, current_groups = defaultdict(list), defaultdict(list)
+    for nav_id, previous in known.items():
+        if nav_id not in updates:
+            old_groups[_signature(previous)].append(previous)
+    for nav_id, incoming in updates.items():
+        if not incoming["missing"]:
+            effective = dict(known[nav_id]) if nav_id in known else {"artists": "[]", "album": None}
+            effective.update(incoming)
+            current_groups[_signature(effective)].append(effective)
+
+    for signature, current in current_groups.items():
+        if not signature[1]:
+            continue
+        for candidate in current:
+            nav_id, album = candidate["nav_id"], _album_key(candidate)
+            if not album or nav_id in known:
+                continue
+            previous = [row for row in old_groups[signature] if _album_key(row) in ("", album)]
+            if len(previous) != 1 or _album_key(previous[0]) != album:
+                continue
+            if sum(_album_key(row) in ("", album) for row in current) != 1:
+                continue
+            old = previous[0]
+            conn.execute(
+                "INSERT INTO nav_id_history VALUES (?, ?, ?, 0) "
+                "ON CONFLICT(server_key, nav_id) DO NOTHING",
+                (server_key, old["nav_id"], old["nav_key"]),
+            )
+            row = updates.pop(nav_id)
+            values = dict.fromkeys(
+                ("duration", "genre", "play_count", "last_played", "rating", "starred", "path")
+            ) | row
+            fields = ", ".join(f"{field} = ?" for field in values)
+            conn.execute(f"UPDATE nav_track SET {fields} WHERE nav_key = ?",
+                         (*values.values(), old["nav_key"]))
+
+
+def previous_tracks_missing(conn: sqlite3.Connection, server_key: str, ids: tuple[str, ...]) -> bool:
+    """Check whether a previous playlist contains a known unavailable recording."""
+    unavailable = {row[0] for row in conn.execute(
+        "SELECT nav_id FROM nav_track WHERE server_key = ? AND missing = 1", (server_key,)
+    )}
+    if not unavailable.isdisjoint(ids):
+        return True
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nav_id_history'"
+    ).fetchone():
+        return False
+    unavailable = {row[0] for row in conn.execute(
+        """
+        SELECT history.nav_id FROM nav_id_history AS history
+        JOIN nav_track AS track USING (nav_key)
+        WHERE history.server_key = ? AND track.missing = 1
+        """,
+        (server_key,),
+    )}
+    return not unavailable.isdisjoint(ids)
 
 
 def _match_exact(conn) -> int:
@@ -511,7 +622,7 @@ def lists(conn: sqlite3.Connection, *, history: bool = False) -> list[dict]:
     return rows if history else [row for row in rows if row["current"]]
 
 
-def _nav_details(row) -> dict:
+def _nav_details(row, recycled) -> dict:
     if row is None:
         return dict.fromkeys(
             ("nav_key", "server_key", "nav_id", "duration", "genre", "play_count",
@@ -522,6 +633,8 @@ def _nav_details(row) -> dict:
         "last_played", "rating", "starred", "path", "missing",
     )}
     values["missing"] = bool(values["missing"])
+    if (values["server_key"], values["nav_id"]) in recycled:
+        values["nav_id"] = None
     if values["starred"] is not None:
         values["starred"] = bool(values["starred"])
     return values
@@ -535,6 +648,13 @@ def tracks(conn: sqlite3.Connection) -> list[dict]:
             membership[row.pop("mid")].append(row)
 
         nav = {row["nav_key"]: row for row in conn.execute("SELECT * FROM nav_track")}
+        recycled = set()
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nav_id_history'"
+        ).fetchone():
+            recycled = {tuple(row) for row in conn.execute(
+                "SELECT server_key, nav_id FROM nav_id_history WHERE recycled = 1"
+            )}
         linked = {
             row["mid"]: row["nav_key"] for row in conn.execute(
                 f"SELECT mid, nav_key FROM match_pair WHERE {_ACTIVE_SQL}"
@@ -556,7 +676,7 @@ def tracks(conn: sqlite3.Connection) -> list[dict]:
                 "qq_mid": mid,
                 "liked": any(item["liked"] for item in current),
                 "memberships": {"current": current, "history": history},
-            } | _nav_details(backend))
+            } | _nav_details(backend, recycled))
 
         for key in sorted(nav.keys() - set(linked.values())):
             row = nav[key]
@@ -569,7 +689,7 @@ def tracks(conn: sqlite3.Connection) -> list[dict]:
                 "qq_mid": None,
                 "liked": False,
                 "memberships": {"current": [], "history": []},
-            } | _nav_details(row))
+            } | _nav_details(row, recycled))
     return records
 
 

@@ -70,8 +70,6 @@ fn append(request: &Value, callback: Callback) -> FnResult<()> {
         "state": state,
         "player_id": player_id,
     });
-    // One append operation keeps workers from interleaving lines. The leading
-    // newline lets the next event follow an interrupted write in the same file.
     let line = format!("\n{event}\n");
     let day = now_ms / 86_400_000;
     let mut file = OpenOptions::new()

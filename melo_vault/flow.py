@@ -268,7 +268,6 @@ def _refresh_command(args, conn):
             lambda: navidrome.sync(conn, client),
             show_counts=("synced", "auto_linked", "available", "marked_missing"),
         )
-        # A failed census can mean the account changed. Do not ingest events for that identity.
         stages["listening"] = (
             _stage(lambda: _ingest(conn, args.home, client)) if stages["navidrome"]["state"] == "complete"
             else {"state": "skipped", "reason": "Navidrome 同步未完成"}

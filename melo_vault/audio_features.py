@@ -19,7 +19,7 @@ _SECTION_SECONDS = 10
 _MAX_FILE_BYTES = 512 * 1024 * 1024
 _MAX_INDEX_ENTRIES = 100_000
 _TIMEOUT = 30
-_VERSION = 1
+_VERSION = 2
 _DEMUXERS = "aac,aiff,ape,asf,flac,matroska,mov,mp3,ogg,wav,wv"
 _TABLE = """
 CREATE TABLE IF NOT EXISTS organize_audio (
@@ -43,9 +43,9 @@ def cached(conn):
 
 def cached_metrics(track, rows):
     row = rows.get(track["nav_key"])
-    if row is not None and not track["missing"] and row["catalog_path"] == track["path"]:
-        if json.loads(row["fingerprint"])[0] == _VERSION:
-            return json.loads(row["metrics"])
+    if (row is not None and not track["missing"] and row["catalog_path"] == track["path"]
+            and json.loads(row["fingerprint"])[0] == _VERSION):
+        return json.loads(row["metrics"])
     return None
 
 
@@ -100,6 +100,8 @@ class MusicFiles:
             if len(matches) > 1:
                 raise AudioError("本地文件匹配不唯一")
             if matches:
+                if length == 1 and len(suffix) > 1:
+                    raise AudioError("仅文件名相同，无法核实所属目录")
                 return self._open_under_root(matches[0])
         raise AudioError("未找到本地文件")
 
@@ -250,6 +252,12 @@ def analyze(conn, root, *, key=None, limit=20, offset=0):
             item["reason"] = str(exc)
         except OSError:
             item["reason"] = "无法安全打开或读取本地音源"
+        if "reason" in item and nav_key in previous:
+            with db.transaction(conn):
+                conn.execute(
+                    "DELETE FROM organize_audio WHERE nav_key = ? AND fingerprint = ? AND catalog_path = ?",
+                    (nav_key, previous[nav_key]["fingerprint"], track["path"]),
+                )
     end = offset + limit
     return {
         "total": len(tracks), "offset": offset, "next_offset": end if end < len(tracks) else None,

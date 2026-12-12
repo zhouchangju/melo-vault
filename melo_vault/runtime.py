@@ -138,7 +138,7 @@ class Runtime:
             toml = tomllib.loads(self.config.read_text(encoding="utf-8"))
         except (ValueError, plistlib.InvalidFileException, OverflowError, ExpatError):
             raise ValueError("Navidrome TOML 或 LaunchAgent 配置无效。") from None
-        if not isinstance(plist, dict):
+        if not isinstance(plist, dict) or not plist:
             raise ValueError("LaunchAgent 配置无效。")
         env = plist.get("EnvironmentVariables", {})
         if (

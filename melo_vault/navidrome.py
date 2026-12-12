@@ -126,7 +126,7 @@ def sync(conn: sqlite3.Connection, client: Client) -> dict:
             {"id": row["nav_id"], "title": row["title"], "missing": True}
             for row in known if not row["missing"] and row["nav_id"] not in second
         ]
-        result = catalog.sync_tracks(conn, client.server_key, list(second.values()) + absent)
+        result = catalog.sync_tracks(conn, client.server_key, list(second.values()) + absent, complete=True)
         conn.execute(_CENSUS_DDL)
         conn.execute(
             "INSERT OR REPLACE INTO nav_census (server_key, song_count, last_scan) VALUES (?, ?, ?)",
@@ -352,7 +352,11 @@ def _playlist_identity(row, client, name, expected_id=None) -> str:
 def _playlist_ids(client, name, playlist_id) -> tuple[str, ...]:
     row = _object(client.call("getPlaylist", id=playlist_id), "playlist")
     _playlist_identity(row, client, name, playlist_id)
-    ids = tuple(_song_id(entry) for entry in _rows(row, "entry"))
+    entries = _rows(row, "entry")
+    if any(entry.get("missing", False) is not False or entry.get("isVideo", False) is not False
+           or entry.get("type", "music") != "music" for entry in entries):
+        raise NavidromeError("回读歌单含已失效或不可播放的录音")
+    ids = tuple(_song_id(entry) for entry in entries)
     count = row.get("songCount", len(ids))
     if not _nonnegative(count) or count != len(ids):
         raise NavidromeError("Navidrome 歌单曲目返回不完整")
@@ -391,6 +395,8 @@ def _publish(conn, client, name, key, keys, *, apply) -> dict:
     known_id = receipt.playlist_id if receipt is not None else None
     if receipt is not None and receipt.name != name:
         raise NavidromeError("歌单名称与已保存的发布回执不同")
+    if apply and receipt is not None and catalog.previous_tracks_missing(conn, client.server_key, receipt.ids):
+        raise NavidromeError("上次发布的歌单仍有曲目缺失或 ID 已复用，未覆盖")
     if receipt is None:
         _check_collisions(client, key, None)
     else:
@@ -410,7 +416,6 @@ def _publish(conn, client, name, key, keys, *, apply) -> dict:
             _save_receipt(conn, client, key, _Receipt(name, known_id, "verified", ids))
         return result | {"state": "verified", "changed": False, "reconciled": reconciled}
     if receipt is not None and receipt.state != "verified":
-        # Require a separate invocation to acknowledge recovery before changing the recovered roster.
         _save_receipt(conn, client, key, _Receipt(name, known_id, "verified", receipt.ids))
         raise NavidromeError("上次发布已核验，请重新执行以更新歌单")
 

@@ -25,7 +25,8 @@
 
    ```sh
    export MELO_HOME="$HOME/.melo-vault"
-   melo server setup --binary "$PWD/navidrome" --music "$HOME/Music"
+   mkdir -p "$HOME/Music/Melo Vault"
+   melo server setup --binary "$PWD/navidrome" --music "$HOME/Music/Melo Vault"
    melo server start
    ```
 
@@ -53,6 +54,8 @@
 
 5. 运行 `melo up --open`。用 `melo connect --relay --copy-password` 复制听众口令，再粘贴到接力页登录。
 
+6. 运行 `melo nav sync` 后，如果需要用本机文件分析音频，在 Navidrome 管理员的播放器设置里，仅为普通用户的 `melo-vault` 播放器启用 **Report Real Path**。再运行 `melo nav sync` 和 `melo analyze --music-dir "$HOME/Music/Melo Vault"`。默认虚拟目录可能改变文件名。本机分析期间请勿修改音源。播放器地址、用户和路径均应指向同一服务。
+
 ## 在其他设备上连接
 
 已有 Tailscale 私网 TCP 转发时，在 `runtime/private.url` 填写 Navidrome 的私网地址，例如 `http://100.77.22.11:4533`。本机的两个服务都绑定回环地址。远端设备通过已有的端口转发连接。
@@ -63,3 +66,25 @@
 | 浏览器接力 | `melo connect --relay` 显示本机地址和对应的 Tailscale `4534` 地址 | `melo connect --relay --copy-password` |
 
 播放器口令保存在 `runtime/player.password`，听众口令保存在 `listener.password`。两个命令只将各自的口令写入剪贴板。
+
+## Tailscale 私网转发
+
+首次配置先用 `tailscale serve status` 确认 4533、4534 没有其他用途，也没有为这些端口启用公网转发。仅在这台 Mac 确实需要作为私人曲库时运行下面的命令。它们使用 [Tailscale Serve 的 TCP 转发](https://tailscale.com/docs/reference/tailscale-cli/serve)，只在同一私网上访问。此处的 HTTP 地址依赖 Tailscale 隧道，不应直接开放在公共网络上。
+
+```sh
+tailscale serve --bg --tcp=4533 tcp://127.0.0.1:4533
+tailscale serve --bg --tcp=4534 tcp://127.0.0.1:4534
+tailscale serve status
+tailscale ip -4
+```
+
+把最后一条命令得到的 IPv4 地址和端口 4533 写到现有的 `~/.melo-vault/runtime/private.url`，文件只放一行带协议的服务器地址，不含登录信息。修改后运行 `melo down` 再运行 `melo up`，随后核对 `melo connect --relay`。
+
+Mac 浏览器使用回环地址。手机需要登录同一 Tailscale 网络并能访问这两个端口。若 Mac 全局代理拦截私网地址，可优先用回环地址或已核实属于自己设备的 MagicDNS 短名连接 Navidrome。浏览器接力页按 Host 校验，请使用 `melo connect --relay` 给出的地址。
+
+要停止私网访问，只关闭本项目配置的两条转发即可。停止应用不会删除 Tailscale 的独立配置。
+
+```sh
+tailscale serve --tcp=4534 off
+tailscale serve --tcp=4533 off
+```

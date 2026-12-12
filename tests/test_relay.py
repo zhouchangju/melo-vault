@@ -166,8 +166,8 @@ class RelayTest(unittest.TestCase):
                     body = json.loads(body)
                 return response.status, response.headers, body
 
-    def login(self, **options):
-        status, headers, body = self.request("POST", "/api/login", data={"password": _PASSWORD}, **options)
+    def login(self, *, password=_PASSWORD, **options):
+        status, headers, body = self.request("POST", "/api/login", data={"password": password}, **options)
         self.assertEqual((status, body), (200, {"ok": True}))
         self.assertIn("HttpOnly", headers["Set-Cookie"])
         self.assertIn("SameSite=Strict", headers["Set-Cookie"])
@@ -175,16 +175,132 @@ class RelayTest(unittest.TestCase):
 
     def transport(self, token, action, *, device="phone", epoch=0, server=None, **fields):
         request = {"action": action, "device": device, "label": device, "epoch": epoch}
-        if action == "load":
+        if action in ("load", "reorder"):
             request |= {"keys": [self.keys["audio-a"]]}
         if action in ("load", "update"):
             request |= {"index": 0, "position_ms": 0, "playing": True, "repeat": "off", "shuffle": False}
-        if action == "update":
+        if action in ("update", "reorder"):
             request["seq"] = 1
         return self.request("POST", "/api/transport", token=token, server=server, data=request | fields)
 
     def audio_path(self, nav_id):
         return "/api/audio?" + urlencode({"key": self.keys[nav_id]})
+
+    def test_running_relay_revokes_sessions_when_password_changes(self):
+        tokens = [self.login(), self.login()]
+        replacement = self.home / "next.password"
+        password_file = self.home / "listener.password"
+        _private(replacement, "replacement-password")
+        replacement.replace(password_file)
+
+        attempts = [
+            ("GET", "/api/state", {"token": tokens[0]}),
+            ("HEAD", self.audio_path("audio-a"), {"token": tokens[1]}),
+            ("POST", "/api/login", {"data": {"password": _PASSWORD}}),
+            ("POST", "/api/login", {"data": {"password": "replacement-password"}}),
+        ]
+        barrier = Barrier(len(attempts))
+
+        def request(attempt):
+            method, path, fields = attempt
+            barrier.wait(timeout=2)
+            return self.request(method, path, **fields)
+
+        with ThreadPoolExecutor(max_workers=len(attempts)) as pool:
+            responses = list(pool.map(request, attempts))
+        self.assertEqual([status for status, _, _ in responses], [401, 401, 401, 200])
+        new_token = responses[-1][1]["Set-Cookie"].split(";", 1)[0]
+        self.assertEqual(self.request("GET", "/api/state", token=new_token)[0], 200)
+
+    def test_missing_or_unsafe_password_does_not_revive_sessions(self):
+        password_file = self.home / "listener.password"
+        for invalid in ("missing", "public", "symlink", "empty"):
+            with self.subTest(invalid=invalid):
+                password_file.unlink(missing_ok=True)
+                _private(password_file, _PASSWORD)
+                token = self.login()
+                if invalid == "public":
+                    password_file.chmod(0o644)
+                elif invalid == "empty":
+                    password_file.write_text("")
+                else:
+                    password_file.unlink()
+                    if invalid == "symlink":
+                        target = self.home / "unsafe-target"
+                        _private(target, _PASSWORD)
+                        password_file.symlink_to(target)
+                self.assertEqual(self.request("GET", "/api/state", token=token)[0], 401)
+                self.assertEqual(self.request("POST", "/api/login", data={"password": _PASSWORD})[0], 401)
+                password_file.unlink(missing_ok=True)
+                _private(password_file, _PASSWORD)
+                self.assertEqual(self.request("GET", "/api/state", token=token)[0], 401)
+                self.assertEqual(self.request("GET", "/api/state", token=self.login())[0], 200)
+
+    def test_password_file_replacement_revokes_even_with_same_contents(self):
+        token = self.login()
+        replacement = self.home / "next.password"
+        _private(replacement, _PASSWORD + "\n")
+        replacement.replace(self.home / "listener.password")
+        self.assertEqual(self.request("GET", "/api/state", token=token)[0], 401)
+        self.assertEqual(self.request("GET", "/api/state", token=self.login())[0], 200)
+
+    def test_nav_key_follows_its_recording_across_qq_link_changes(self):
+        token = self.login()
+        original = self.keys["audio-a"]
+        self.assertEqual(self.transport(token, "load")[0], 200)
+        with closing(db.connect(self.home)) as conn:
+            catalog.set_match(conn, "confirm", "only-qq", original)
+        status, _, claimed = self.transport(token, "claim", device="tablet", epoch=1)
+        self.assertEqual(status, 200)
+        self.assertEqual(claimed["items"][0]["key"], original)
+        self.assertEqual(self.request("GET", self.audio_path("audio-a"), token=token)[0], 200)
+        self.assertEqual(self.upstream.streams[-1][0], "audio-a")
+        _, _, home = self.request("GET", "/api/home", token=token)
+        self.assertEqual([item["key"] for item in home["items"] if item["nav_id"] == "audio-a"], ["qq:only-qq"])
+
+        self.assertEqual(self.transport(token, "load", epoch=2, keys=["qq:only-qq"])[0], 200)
+        with closing(db.connect(self.home)) as conn:
+            catalog.set_match(conn, "unlink", "only-qq", original)
+        self.assertEqual(self.transport(token, "claim", epoch=3)[0], 422)
+        self.assertEqual(self.request("GET", self.audio_path("audio-a"), token=token)[0], 200)
+        with closing(db.connect(self.home)) as conn:
+            catalog.set_match(conn, "confirm", "only-qq", self.keys["audio-b"])
+        self.assertEqual(self.transport(token, "claim", epoch=3)[0], 422)
+        self.assertEqual(self.transport(token, "update", epoch=3)[0], 422)
+        self.assertEqual(self.transport(token, "reorder", epoch=3, index=0, shuffle=True, keys=["qq:only-qq"])[0], 422)
+        audio = "/api/audio?" + urlencode({"key": "qq:only-qq", "nav_id": "audio-a"})
+        self.assertEqual(self.request("GET", audio, token=token)[0], 404)
+        self.assertEqual(self.request("GET", self.audio_path("audio-a"), token=token)[0], 200)
+        self.assertEqual(self.upstream.streams[-1][0], "audio-a")
+
+    def test_reorder_keeps_playback_occurrence_and_rejects_queue_edits(self):
+        token = self.login()
+        a, b = self.keys["audio-a"], self.keys["audio-b"]
+        keys = [a, b, a, b, a]
+        self.assertEqual(self.transport(token, "load", keys=keys, index=1)[0], 200)
+        self.assertEqual(self.transport(token, "update", epoch=1, index=1, position_ms=500)[0], 200)
+        changes = {"keys": [a, b, b, a, a], "index": 1, "seq": 2, "shuffle": True, "epoch": 1}
+        for invalid in (
+            {"device": "tablet"}, {"epoch": 0}, {"seq": 1}, {"index": 2},
+            {"keys": [b, b, b, a, a]}, {"keys": [a, a, b, b, a]}, {"keys": [a, b, a, a, a]},
+        ):
+            status, _, _ = self.transport(token, "reorder", **(changes | invalid))
+            self.assertEqual(status, 409, invalid)
+        status, _, state = self.transport(token, "reorder", **changes)
+        self.assertEqual(status, 200)
+        self.assertEqual((state["epoch"], state["index"], state["position_ms"], state["playing"]), (1, 1, 500, True))
+        self.assertTrue(state["shuffle"])
+        self.assertEqual([item["key"] for item in state["items"]], changes["keys"])
+        self.assertEqual(self.transport(token, "reorder", **changes)[0], 409)
+        self.assertEqual(self.transport(
+            token, "update", epoch=1, seq=3, index=1, position_ms=20000, playing=False, ended=True,
+        )[0], 200)
+        self.assertEqual(self.transport(token, "update", epoch=1, seq=4, index=2)[0], 200)
+        events = [(params["mediaId"], params["state"], params["positionMs"]) for _, params in self.upstream.calls]
+        self.assertEqual(events, [
+            ("audio-b", "starting", 500), ("audio-b", "playing", 500),
+            ("audio-b", "stopped", 20000), ("audio-b", "starting", 0), ("audio-b", "playing", 0),
+        ])
 
     def test_unauthorized_host_origin_logout_and_login_rate(self):
         for method, path in (("GET", "/api/home"), ("GET", "/api/state"), ("HEAD", self.audio_path("audio-a"))):
@@ -279,6 +395,13 @@ class RelayTest(unittest.TestCase):
                 self.assertEqual(self.specs[-1]["limit"], 2)
                 self.assertTrue(self.specs[-1]["playable_only"])
                 self.assertEqual(len(result["items"]), 2)
+
+    def test_explicit_track_count_survives_page_default(self):
+        token = self.login()
+        with patch.object(melo_vault.mixes, "parse", return_value={"limit": 36}):
+            status, _, _ = self.request("POST", "/api/mix", token=token, data={"text": "来36首"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.specs[-1]["limit"], 36)
 
     def test_range_head_and_backend_errors(self):
         token = self.login()

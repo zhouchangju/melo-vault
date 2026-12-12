@@ -336,6 +336,17 @@ class MixTest(unittest.TestCase):
         self.conn.rollback()
         self.assertEqual(self.keys({"liked_only": True}, now=now), ["qq:mid-a"])
 
+    def test_scene_note_is_not_a_positive_rating(self):
+        self.add_nav(child("track", title="配乐", artist="乐队"))
+        key = self.key("track")
+        spec = {"scene": "study"}
+        before = self.results(spec)["items"][0]
+        mixes.annotate(self.conn, key, scene="study", note="非常不适合，一听就分心")
+        current = self.results(spec, now=datetime.now(UTC))["items"][0]
+        self.assertEqual(current["annotations"][0]["note"], "非常不适合，一听就分心")
+        self.assertEqual(current["score"], before["score"])
+        self.assertNotIn("手工场景标注", current["reasons"])
+
     def test_preference_reasons_require_other_eligible_recordings(self):
         self.add_nav(
             child("preferred", title="收藏曲目", artist="合成乐队", starred=True),

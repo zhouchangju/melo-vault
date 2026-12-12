@@ -26,7 +26,7 @@ class OrganizeTest(unittest.TestCase):
     def cli(self, *args, works=True):
         result = subprocess.run(
             [sys.executable, "-m", "melo_vault", "--home", str(self.home), "--json", *map(str, args)],
-            capture_output=True, text=True, timeout=40,
+            capture_output=True, text=True, timeout=40, check=False,
         )
         if not works:
             self.assertNotEqual(result.returncode, 0, result)
@@ -208,6 +208,20 @@ class OrganizeTest(unittest.TestCase):
         self.assertTrue(any("本地音频片段音量平稳" in reason for reason in plan["items"][0]["reasons"]))
         self.add_nav(child("nav-a", path="new.wav"))
         self.assertIsNone(self.cli("classify", "--key", key)["items"][0]["audio"])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg")
+    def test_same_filename_in_wrong_album_does_not_supply_metrics(self):
+        source = self.audio("album-a/01.wav", (2_000,))
+        keys = self.add_nav(
+            child("good", path="album-a/01.wav", title="first"),
+            child("lost", path="album-b/01.wav", title="second"),
+        )
+        items = {row["key"]: row for row in self.cli("analyze", "--music-dir", self.music)["items"]}
+        self.assertEqual(items[keys["good"]]["status"], "analyzed")
+        self.assertEqual(items[keys["lost"]]["status"], "unavailable")
+        source.unlink()
+        self.cli("analyze", "--music-dir", self.music)
+        self.assertTrue(all(row["audio"] is None for row in self.cli("context")["items"]))
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg")
     def test_path_conflicts_traversal_and_symlink_escape(self):

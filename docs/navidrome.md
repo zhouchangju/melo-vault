@@ -39,6 +39,8 @@ Publish accepts the catalog's QQ and Navidrome keys. It retains the first occurr
 
 Apply creates a private playlist on the first write and uses the stored ID for subsequent replacements. The connector checks the owner, name, privacy, editability, and exact order before replacing and after writing. Same-name playlists visible to the account cause a conflict, even if they belong to another user. The local lock serializes writes from the same catalog. The server API has no conditional replacement, so an external change during the write can race the preflight check.
 
+Apply stops if a previously published recording is still unavailable in the catalog. This protects a saved rule with `playable_only` when its new selection omits the unavailable recording. A unique [exact recording match](catalog.md#python-reference) under a fresh ID can restore the original catalog key. If several files match, inspect `match report` and confirm the intended version. Use `match unlink` first if the QQ track still has a link to the missing version. Publish under a new name if the previous playlist still has a protected missing recording.
+
 ### Interrupted publication
 
 | Receipt state | Meaning |

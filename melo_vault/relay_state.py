@@ -1,6 +1,7 @@
 """Durable playback positions, ownership and Navidrome playback occurrences."""
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 
 from . import db
@@ -98,7 +99,7 @@ class Transport:
     @classmethod
     def parse(cls, body):
         action = text(body, "action", 16)
-        if action not in ("load", "claim", "update"):
+        if action not in ("load", "claim", "update", "reorder"):
             raise RequestError(400, "播放操作无效")
         ended = boolean(body, "ended", default=False)
         if ended and (action != "update" or boolean(body, "playing")):
@@ -111,13 +112,15 @@ class Transport:
             return cls(*common)
         keys = ()
         seq = 0
-        if action == "load":
+        if action in ("load", "reorder"):
             raw_keys = body.get("keys")
             if not isinstance(raw_keys, list) or not 1 <= len(raw_keys) <= _MAX_QUEUE:
                 raise RequestError(400, "播放队列为空或过长")
             keys = tuple(text({"key": key}, "key", 256) for key in raw_keys)
-        else:
+        if action in ("update", "reorder"):
             seq = integer(body, "seq", 1)
+        if action == "reorder":
+            return cls(*common, keys, integer(body, "index"), shuffle=boolean(body, "shuffle"), seq=seq)
         repeat = text(body, "repeat", 3)
         if repeat not in ("off", "one", "all"):
             raise RequestError(400, "循环方式无效")
@@ -127,16 +130,16 @@ class Transport:
         )
 
 
-def _playable(lookup, key):
+def _playable(lookup, key, *, nav_id=None):
     track = lookup(key)
-    if not track or not track["playable"]:
+    if not track or not track["playable"] or (nav_id is not None and track["nav_id"] != nav_id):
         raise RequestError(422, "队列包含无法播放的曲目")
     return track
 
 
 def _apply(playback, request, lookup):
     if request.epoch != playback.epoch or (
-        request.action == "update"
+        request.action in ("update", "reorder")
         and (request.device != playback.owner or request.seq <= playback.seq)
     ):
         raise RequestError(409, "播放已转移", state=playback.public())
@@ -144,13 +147,30 @@ def _apply(playback, request, lookup):
     if request.action == "claim":
         if not playback.items:
             raise RequestError(422, "当前没有可接力的队列")
-        _playable(lookup, playback.items[playback.index]["key"])
+        item = playback.items[playback.index]
+        _playable(lookup, item["key"], nav_id=item["nav_id"])
         playback.epoch += 1
         playback.owner, playback.label = request.device, request.label
         playback.seq, playback.playing = 0, True
         return []
 
     items = playback.items
+    if request.action == "reorder":
+        keys = tuple(item["key"] for item in items)
+        after_current = playback.index + 1
+        if (
+            not items or request.index != playback.index
+            or request.keys[:after_current] != keys[:after_current]
+            or Counter(request.keys[after_current:]) != Counter(keys[after_current:])
+        ):
+            raise RequestError(409, "重排必须保留当前曲目和队列内容", state=playback.public())
+        item = items[playback.index]
+        _playable(lookup, item["key"], nav_id=item["nav_id"])
+        by_key = {item["key"]: item for item in items}
+        playback.items = [by_key[key] for key in request.keys]
+        playback.shuffle, playback.seq = request.shuffle, request.seq
+        return []
+
     if request.action == "load":
         items = [_playable(lookup, key) for key in request.keys]
     if request.index >= len(items):
@@ -178,7 +198,8 @@ def _apply(playback, request, lookup):
 
     playback.seq = request.seq
     if request.playing:
-        track = _playable(lookup, items[request.index]["key"])
+        item = items[request.index]
+        track = _playable(lookup, item["key"], nav_id=item["nav_id"])
         nav_id = track["nav_id"]
         if playback.reported_id and playback.reported_id != nav_id:
             events.append((playback.reported_id, "stopped", previous_position))

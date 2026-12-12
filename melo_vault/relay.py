@@ -43,7 +43,11 @@ _CONTENT_RANGE = re.compile(r"bytes (\d{1,18})-(\d{1,18})/(\d{1,18})", re.ASCII)
 _UNSATISFIED_RANGE = re.compile(r"bytes \*/\d{1,18}", re.ASCII)
 
 
-def _private_text(path):
+def _file_version(info):
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns
+
+
+def _private_text(path, *, with_version=False):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())
@@ -53,9 +57,13 @@ def _private_text(path):
         ):
             raise ValueError("接力配置必须是当前用户独占的私有普通文件")
         data = handle.read(4097)
+        version = _file_version(info)
+        if with_version and version != _file_version(path.lstat()):
+            raise ValueError("接力配置读取时已更改")
     if len(data) > 4096 or b"\0" in data:
         raise ValueError("接力配置内容无效")
-    return data.decode("utf-8").strip()
+    value = data.decode("utf-8").strip()
+    return (value, version) if with_version else value
 
 
 def _private_origin(home, port):
@@ -92,8 +100,11 @@ def _media_error():
 
 
 class Sessions:
-    def __init__(self, password):
-        self.password = self.digest(password)
+    def __init__(self, password_file):
+        self.password_file = password_file
+        self.credential = self._read_credential()
+        if self.credential is None:
+            raise ValueError("无法读取私有听众口令文件")
         self.tokens = {}
         self.failures = deque()
         self.lock = Lock()
@@ -102,14 +113,32 @@ class Sessions:
     def digest(value):
         return hashlib.sha256(value.encode("utf-8")).digest()
 
+    def _read_credential(self):
+        try:
+            password, version = _private_text(self.password_file, with_version=True)
+        except (OSError, ValueError):
+            return None
+        if password:
+            return self.digest(password), version
+        return None
+
+    def _refresh(self):
+        credential = self._read_credential()
+        if credential != self.credential:
+            self.tokens.clear()
+            self.credential = credential
+
     def login(self, password, previous, host):
         with self.lock:
+            self._refresh()
+            if self.credential is None:
+                raise RequestError(401, "听众口令暂不可用")
             now = time.monotonic()
             while self.failures and self.failures[0] <= now - 60:
                 self.failures.popleft()
             if len(self.failures) >= _LOGIN_ATTEMPTS:
                 raise RequestError(429, "登录尝试过多，请稍后再试")
-            if not secrets.compare_digest(self.password, self.digest(password)):
+            if not secrets.compare_digest(self.credential[0], self.digest(password)):
                 self.failures.append(now)
                 raise RequestError(401, "口令不正确")
             self.tokens = {token: session for token, session in self.tokens.items() if session[1] > now}
@@ -122,6 +151,7 @@ class Sessions:
 
     def authorized(self, token, host):
         with self.lock:
+            self._refresh()
             session = self.tokens.get(token)
             return bool(session and session[0] == host and session[1] > time.monotonic())
 
@@ -139,13 +169,7 @@ class RelayServer(ThreadingHTTPServer):
         self.home = Path(home)
         with closing(db.connect(self.home)) as conn:
             relay_state.initialize(conn)
-        try:
-            password = _private_text(self.home / "listener.password")
-        except (OSError, ValueError):
-            raise ValueError("无法读取私有听众口令文件") from None
-        if not password or len(password) > 4096:
-            raise ValueError("听众口令不能为空或过长")
-        self.sessions = Sessions(password)
+        self.sessions = Sessions(self.home / "listener.password")
         self.transport_lock = Lock()
         self.client = self._client()
         identity = [self.client.server_key, self.client.username] if self.client else []
@@ -305,6 +329,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         if operation is None:
             raise RequestError(404, "请求地址不存在")
         body = self._body() if method == "POST" else {}
+        if method == "POST" and not self.server.sessions.authorized(token, self.host):
+            raise RequestError(401, "请先登录")
         with closing(db.connect(self.server.home)) as conn:
             result = operation(conn, body)
         self._json(result)
@@ -346,7 +372,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             raise RequestError(400, "请求 JSON 无效")
         return body
 
-    def _catalog(self, conn):
+    def _catalog(self, conn, *, playback_keys=False):
         client = self.server.client
         rows = {}
         for track in catalog.tracks(conn):
@@ -368,6 +394,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             if track["qq_mid"]:
                 row["qq_mid"] = track["qq_mid"]
             rows[row["key"]] = row
+            if playback_keys and own and track["nav_key"] != row["key"]:
+                rows[track["nav_key"]] = row | {"key": track["nav_key"]}
         return rows
 
     def _home(self, conn, body):
@@ -380,10 +408,10 @@ class RelayHandler(BaseHTTPRequestHandler):
     def _mix(self, conn, body):
         from . import mixes
 
-        limit = integer(body, "limit", 1, 100, default=20)
+        by_text, by_name = "text" in body, "name" in body
+        limit = integer(body, "limit", 1, 100, default=100 if by_text or by_name else 20)
         playable_only = boolean(body, "playable_only", default=False)
         rows = self._catalog(conn)
-        by_text, by_name = "text" in body, "name" in body
         if (by_text and by_name) or not (by_text or by_name or playable_only):
             raise RequestError(400, "请输入选歌条件或选择已保存的规则")
         if not by_text and not by_name:
@@ -394,7 +422,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 mixes.parse(conn, text(body, "text", 500)) if by_text
                 else mixes.load(conn, text(body, "name", 120))
             )
-            limit = min(limit, spec.get("limit", limit))
+            limit = min(limit, spec.get("limit", 20))
             playable_only = playable_only or spec.get("playable_only", False)
             spec = {**spec, "limit": limit, "playable_only": playable_only}
             result = mixes.generate(conn, spec)
@@ -454,7 +482,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         def lookup(key):
             nonlocal rows
             if rows is None:
-                rows = self._catalog(conn)
+                rows = self._catalog(conn, playback_keys=True)
             return rows.get(key)
 
         with self.server.transport_lock:
@@ -474,13 +502,16 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _audio(self, query):
         try:
-            params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=1)
+            params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
+            if set(params) - {"key", "nav_id"} or any(len(values) != 1 for values in params.values()):
+                raise ValueError
             key = text({"key": params["key"][0]}, "key", 256)
+            nav_id = params.get("nav_id", [None])[0]
         except (KeyError, ValueError):
             raise RequestError(400, "音频曲目键无效") from None
         with closing(db.connect(self.server.home)) as conn:
-            track = self._catalog(conn).get(key)
-        if not track or not track["playable"]:
+            track = self._catalog(conn, playback_keys=True).get(key)
+        if not track or not track["playable"] or (nav_id is not None and track["nav_id"] != nav_id):
             raise RequestError(404, "找不到可播放的曲目")
         ranges = self.headers.get_all("Range", [])
         match = _BYTE_RANGE.fullmatch(ranges[0]) if len(ranges) == 1 else None

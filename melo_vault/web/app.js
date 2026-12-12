@@ -2,8 +2,6 @@
 
 const byId = (id) => document.getElementById(id);
 const audio = byId("audio");
-const device = Array.from(crypto.getRandomValues(new Uint8Array(16)),
-  (value) => value.toString(16).padStart(2, "0")).join("");
 const defaultLabel = /iPhone|iPod/.test(navigator.userAgent) ? "这台 iPhone"
   : /iPad/.test(navigator.userAgent) ? "这台 iPad"
     : /Android/.test(navigator.userAgent) ? "这台 Android"
@@ -16,6 +14,7 @@ const blank = () => ({
 
 let signedIn = false;
 let session = 0;
+let device = "";
 let state = blank();
 let queueVersion = 0;
 let renderedQueueVersion = -1;
@@ -94,10 +93,12 @@ function showLogin(message = "") {
   signedIn = false;
   if (wasSignedIn) {
     ++session;
+    device = "";
     stopLocal(true);
     state = blank();
     queueVersion++;
     seq = 0;
+    operations = Promise.resolve();
     pending = null;
     reportPending = null;
     stateAvailable = false;
@@ -120,6 +121,8 @@ function showLogin(message = "") {
 }
 
 async function enter(data) {
+  device = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    (value) => value.toString(16).padStart(2, "0")).join("");
   signedIn = true;
   setScreen(true);
   byId("login-form").hidden = true;
@@ -505,8 +508,11 @@ function useSnapshot(snapshot, source) {
   stateAvailable = true;
   const changedOwner = snapshot.epoch !== state.epoch || snapshot.owner !== state.owner;
   if (source === "poll" && !changedOwner && owns()) return true;
-  if (changedOwner) {
+  if (changedOwner || snapshot.items.length !== state.items.length
+    || snapshot.items.some((item, index) => item.key !== state.items[index]?.key)) {
     queueVersion++;
+  }
+  if (changedOwner) {
     seq = 0;
     if (source !== "grant") {
       const lost = owns();
@@ -598,7 +604,7 @@ function startPlayback(item) {
   positionTarget = null;
   media?.cancel();
   audio.muted = true;
-  const source = "/api/audio?key=" + encodeURIComponent(item.key);
+  const source = "/api/audio?" + new URLSearchParams({ key: item.key, nav_id: item.nav_id });
   if (audio.getAttribute("src") !== source || audio.error) {
     audio.src = source;
   }
@@ -685,19 +691,17 @@ async function localPlay(index, position = 0) {
   }
 }
 
-async function remotePlay(action, fields, { preserveAudio = false } = {}) {
+async function remotePlay(action, fields) {
   if (!signedIn || !stateAvailable || pending || pageHidden) return;
   const currentSession = session;
   const epoch = state.epoch;
   const task = { remote: true };
   pending = task;
-  if (!preserveAudio) {
-    if (owns()) state = { ...state, position_ms: readPosition(), playing: false };
-    stopLocal(true);
-    // WebKit grants playback permission to this element during the click.
-    // It has no source until the grant identifies the track.
-    audio.play().catch(() => {});
-  }
+  if (owns()) state = { ...state, position_ms: readPosition(), playing: false };
+  stopLocal(true);
+  // WebKit grants playback permission to this element during the click.
+  // It has no source until the grant identifies the track.
+  audio.play().catch(() => {});
   notice("player-status");
   renderPlayer();
   try {
@@ -710,22 +714,20 @@ async function remotePlay(action, fields, { preserveAudio = false } = {}) {
     });
     if (currentSession !== session) return;
     if (!snapshot || !useSnapshot(snapshot, "grant") || !owns()) {
-      if (!preserveAudio) stopLocal();
+      stopLocal();
       if (!pageHidden && !owns()) notice("player-status", "播放已切换到另一台设备。");
       return;
     }
-    if (!preserveAudio) {
-      if (pageHidden) {
-        stopLocal();
-        saveOnExit();
-      } else if (!await finishPlayback(startPlayback(track()), snapshot.position_ms)
-        && owns() && state.epoch === snapshot.epoch && !pageHidden) {
-        playFailure();
-      }
+    if (pageHidden) {
+      stopLocal();
+      saveOnExit();
+    } else if (!await finishPlayback(startPlayback(track()), snapshot.position_ms)
+      && owns() && state.epoch === snapshot.epoch && !pageHidden) {
+      playFailure();
     }
   } catch (error) {
     if (currentSession === session) {
-      if (!preserveAudio) stopLocal();
+      stopLocal();
       handleTransportError(error);
     }
   } finally {
@@ -819,7 +821,7 @@ byId("repeat").addEventListener("click", () => {
   renderPlayer();
   report();
 });
-byId("shuffle").addEventListener("click", () => {
+byId("shuffle").addEventListener("click", async () => {
   if (!owns() || pending) return;
   const shuffle = !state.shuffle;
   if (!shuffle || state.index >= state.items.length - 2) {
@@ -830,9 +832,28 @@ byId("shuffle").addEventListener("click", () => {
   }
   const afterCurrent = state.index + 1;
   const order = [...state.items.slice(0, afterCurrent), ...shuffled(state.items.slice(afterCurrent))];
-  remotePlay("load", {
-    ...playbackFields(), keys: order.map((item) => item.key), shuffle,
-  }, { preserveAudio: true });
+  const { epoch, index } = state;
+  const alreadyEnded = audio.ended;
+  const task = {};
+  pending = task;
+  notice("player-status");
+  renderPlayer();
+  try {
+    const snapshot = await serialize(() => {
+      if (pending !== task || !owns() || state.epoch !== epoch || pageHidden) return null;
+      return transport("reorder", epoch, { index, keys: order.map((item) => item.key), shuffle, seq: ++seq });
+    });
+    if (snapshot && pending === task) useSnapshot(snapshot, "reorder");
+  } catch (error) {
+    if (pending === task) handleTransportError(error);
+  } finally {
+    if (pending === task) {
+      pending = null;
+      renderPlayer();
+      if (!alreadyEnded && audio.ended) finishTrack();
+      else report();
+    }
+  }
 });
 
 byId("seek").addEventListener("input", (event) => {
@@ -863,7 +884,7 @@ audio.addEventListener("pause", () => {
     report();
   }
 });
-audio.addEventListener("ended", async () => {
+async function finishTrack() {
   if (!owns() || pending || pageHidden || media?.phase !== "active" || !audio.ended) return;
   if (media.seekedToEnd) {
     renderPlayer();
@@ -890,7 +911,8 @@ audio.addEventListener("ended", async () => {
   if (!owns() || state.epoch !== epoch || pageHidden) return;
   if (state.repeat === "one") localPlay(state.index);
   else if (state.index < state.items.length - 1 || state.repeat === "all") move(state.index + 1);
-});
+}
+audio.addEventListener("ended", finishTrack);
 audio.addEventListener("error", () => {
   if (!media || !audio.error) return;
   media.failed = true;
