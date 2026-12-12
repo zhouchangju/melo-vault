@@ -14,8 +14,10 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from http.cookiejar import CookieJar
 from pathlib import Path
+from threading import Thread
 
 from tests.test_catalog import playlist, snapshot, song
 
@@ -87,8 +89,8 @@ def disposable_server(binary, root):
 
             def query(method, /, **params):
                 salt = secrets.token_hex(10)
-                auth = dict(u=user, s=salt, t=hashlib.md5((password + salt).encode()).hexdigest(),
-                            v="1.16.1", c="IndependentReader", f="json")
+                auth = {"u": user, "s": salt, "t": hashlib.md5((password + salt).encode()).hexdigest(),
+                        "v": "1.16.1", "c": "IndependentReader", "f": "json"}
                 body = urllib.parse.urlencode({**auth, **params}, doseq=True).encode()
                 with _LOCAL.open(url + "/rest/" + method, data=body, timeout=5) as response:
                     inner = json.load(response)["subsonic-response"]
@@ -126,7 +128,7 @@ class LiveCatalogTest(unittest.TestCase):
     def command(self, *args, success=True):
         run = subprocess.run(
             [sys.executable, "-m", "melo_vault", "--home", str(self.home), "--json", *args],
-            text=True, capture_output=True, timeout=30,
+            text=True, capture_output=True, timeout=30, check=False,
         )
         if self.secret in (run.stdout + run.stderr):
             self.fail("A credential reached command output")
@@ -204,3 +206,78 @@ class LiveCatalogTest(unittest.TestCase):
         cleared = next(t for t in self.command("catalog", "export")["tracks"] if t["nav_id"] == first)
         self.assertFalse(cleared["starred"])
         self.assertFalse(cleared["rating"])
+
+    def test_live_hand_off_and_real_audio_byte_ranges(self):
+        from melo_vault import db, navidrome, relay
+
+        password = secrets.token_urlsafe(18)
+        secret = self.home / "listener.password"
+        secret.touch(mode=0o600)
+        secret.write_text(password)
+        with closing(db.connect(self.home)) as conn:
+            navidrome.sync(conn, navidrome.Client.from_home(self.home))
+        clients = [
+            urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(CookieJar())
+            )
+            for _ in range(2)
+        ]
+        with relay.RelayServer(self.home, 0) as server:
+            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+
+            def api(index, path, body=None, *, status=200, headers=None):
+                data = None if body is None else json.dumps(body).encode()
+                request = urllib.request.Request(
+                    origin + "/api/" + path, data=data,
+                    headers={"Origin": origin, "Content-Type": "application/json", **(headers or {})},
+                )
+                try:
+                    response = clients[index].open(request, timeout=8)
+                except urllib.error.HTTPError as exc:
+                    response = exc
+                with response:
+                    self.assertEqual(response.status, status)
+                    raw = response.read()
+                    if response.headers.get_content_type() == "application/json":
+                        self.assertNotIn(password.encode(), raw)
+                        self.assertNotIn(self.secret.encode(), raw)
+                        return json.loads(raw)
+                    return raw
+
+            try:
+                api(0, "home", status=401)
+                for device in range(2):
+                    api(device, "login", {"password": password})
+                tracks = api(0, "home")["items"]
+                by_title = {item["album"]: item["key"] for item in tracks}
+                first, second = by_title["Record 1"], by_title["Record 2"]
+                request = "audio?" + urllib.parse.urlencode({"key": first})
+                part = api(1, request, status=206, headers={"Range": "bytes=2048-2559"})
+                self.assertEqual(part, (self.home / "music" / "1.flac").read_bytes()[2048:2560])
+                api(0, request, status=416, headers={"Range": "bytes=999999999-"})
+                options = {"device": "one", "label": "Mac", "playing": True, "repeat": "all", "shuffle": True}
+                queue = [first, second, first]
+                start = api(0, "transport", dict(options, action="load", index=2, keys=queue,
+                                                position_ms=0, epoch=0))
+                update = dict(options, action="update", index=2, position_ms=7130, epoch=start["epoch"], seq=1)
+                api(0, "transport", update)
+                claimed = api(1, "transport", {"device": "two", "label": "Phone", "action": "claim",
+                                               "epoch": start["epoch"]})
+                self.assertEqual((claimed["index"], claimed["position_ms"]), (2, 7130))
+                self.assertEqual([s["key"] for s in claimed["items"]], queue)
+                self.assertEqual((claimed["repeat"], claimed["shuffle"]), ("all", True))
+                api(0, "transport", dict(update, seq=2, position_ms=8050), status=409)
+                self.assertEqual(api(0, "state")["owner"], "two")
+                self.assertEqual(self.read("getSong", id=self.ids["Record 1"])["song"].get("playCount", 0), 0)
+                mobile = dict(update, device="two", label="Phone", epoch=claimed["epoch"])
+                api(1, "transport", dict(mobile, position_ms=7990))
+                api(1, "transport", dict(mobile, seq=2, index=1, position_ms=100))
+                self.assertEqual(self.read("getSong", id=self.ids["Record 1"])["song"]["playCount"], 1)
+                self.assertNotIn("entry", self.read("getPlayQueueByIndex")["playQueueByIndex"])
+                api(1, "logout", {})
+                api(1, request, status=401)
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)

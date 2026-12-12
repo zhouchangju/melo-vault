@@ -1,19 +1,24 @@
 """Navidrome catalog, private playlist publication, and indexed saved queues."""
 
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
 import fcntl
 import json
 import os
-from pathlib import Path
 import sqlite3
 import unicodedata
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 from uuid import UUID
 
 from . import catalog, db
-from .nav_transport import Client, NavidromeError, _check_private, clean_text, username_key
-
+from .nav_transport import (
+    Client,
+    NavidromeError,
+    _check_private,
+    clean_text,
+    username_key,
+)
 
 _PAGE_SIZE = 300
 _MAX_PAGES = 10_000

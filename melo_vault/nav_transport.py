@@ -1,16 +1,16 @@
 """Private configuration and direct OpenSubsonic transport."""
 
-from contextlib import contextmanager
-from hashlib import md5, sha256
 import http.client
 import ipaddress
 import json
 import math
 import os
-from pathlib import Path
 import re
 import secrets
 import stat
+from contextlib import contextmanager
+from hashlib import md5, sha256
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 

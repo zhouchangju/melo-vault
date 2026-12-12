@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import stat
 import time
 from collections import deque
@@ -240,7 +241,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         except RequestError as exc:
             if not self._responded:
                 self._json(exc.payload, exc.status)
-        except Exception:
+        except (OSError, ValueError, sqlite3.Error):
             if not self._responded:
                 self._json({"error": "接力服务暂时无法处理请求"}, 500)
 
@@ -393,9 +394,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                 mixes.parse(conn, text(body, "text", 500)) if by_text
                 else mixes.load(conn, text(body, "name", 120))
             )
-            spec = {**spec, "limit": limit}
-            if "playable_only" in body:
-                spec["playable_only"] = playable_only
+            limit = min(limit, spec.get("limit", limit))
+            playable_only = playable_only or spec.get("playable_only", False)
+            spec = {**spec, "limit": limit, "playable_only": playable_only}
             result = mixes.generate(conn, spec)
         except RequestError:
             raise
@@ -439,7 +440,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         try:
             navidrome.sync(conn, client)
             listening.ingest(conn, self.server.home, client.server_key, client.username)
-        except Exception:
+        except (OSError, ValueError, sqlite3.Error):
             raise _media_error() from None
         return self._home(conn, body)
 
@@ -465,7 +466,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                         "reportPlayback", mediaId=nav_id, mediaType="song",
                         state=state, positionMs=position,
                     )
-                except Exception:
+                except (OSError, ValueError):
                     failed = True
             if failed:
                 raise _media_error()
@@ -496,7 +497,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 return
             exc.close()
             raise _media_error() from None
-        except Exception:
+        except (OSError, ValueError):
             raise _media_error() from None
 
         with closing(response):
@@ -511,7 +512,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 chunk = _audio_chunk(response, remaining)
                 if not chunk and remaining:
                     raise ValueError
-            except Exception:
+            except (OSError, ValueError):
                 raise _media_error() from None
             self._start(response.status, headers)
             while chunk:

@@ -6,11 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import closing
 from pathlib import Path
 
 from melo_vault import catalog, db
-
 
 ACCOUNT = "synthetic-account-12345"
 FOREIGN_OWNER = "synthetic-owner-98765"

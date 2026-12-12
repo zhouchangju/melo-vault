@@ -1,20 +1,21 @@
 import argparse
-from contextlib import closing
-from copy import deepcopy
-from hashlib import md5
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from pathlib import Path
 import tempfile
 import threading
 import traceback
 import unittest
+from contextlib import closing
+from copy import deepcopy
+from hashlib import md5
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
 from melo_vault import catalog, db, navidrome
 from melo_vault.navidrome import Client, NavidromeError
-from tests.test_catalog import snapshot, song as qq_song
+from tests.test_catalog import snapshot
+from tests.test_catalog import song as qq_song
 
 
 def song(track_id, **fields):
@@ -220,9 +221,8 @@ class ConnectorTests(unittest.TestCase):
         with self.assertRaises(NavidromeError):
             self.publish("a", apply=True)
         self.client.mode = None
-        with closing(db.connect(self.home)) as restarted:
-            with self.assertRaises(NavidromeError):
-                navidrome.publish(restarted, self.client, "个人混音", [self.keys()["a"]], apply=True)
+        with closing(db.connect(self.home)) as restarted, self.assertRaises(NavidromeError):
+            navidrome.publish(restarted, self.client, "个人混音", [self.keys()["a"]], apply=True)
         self.assertEqual(len(self.client.writes), 1)
         self.assertEqual(len(self.client.playlists), 1)
 
@@ -282,9 +282,8 @@ class ConnectorTests(unittest.TestCase):
                     navidrome.publish(second, self.client, "个人混音", [self.keys()["a"]], apply=True)
 
             self.client.while_writing = overlap
-            with db.transaction(self.conn):
-                with self.assertRaises(NavidromeError):
-                    self.publish("a", apply=True)
+            with db.transaction(self.conn), self.assertRaises(NavidromeError):
+                self.publish("a", apply=True)
             self.publish("a", apply=True)
         self.assertEqual(len(self.client.writes), 1)
 

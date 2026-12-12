@@ -266,6 +266,20 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.syncs, ["listener"])
         self.assertEqual(self.ingests, [(self.home, "own-server", "listener")])
 
+    def test_page_limit_does_not_expand_a_small_request_or_saved_rule(self):
+        token = self.login()
+        for field, operation in (("text", "parse"), ("name", "load")):
+            with self.subTest(field=field), patch.object(
+                melo_vault.mixes, operation, return_value={"limit": 2, "playable_only": True},
+            ):
+                status, _, result = self.request(
+                    "POST", "/api/mix", token=token, data={field: "只听两首", "limit": 40},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(self.specs[-1]["limit"], 2)
+                self.assertTrue(self.specs[-1]["playable_only"])
+                self.assertEqual(len(result["items"]), 2)
+
     def test_range_head_and_backend_errors(self):
         token = self.login()
         path = self.audio_path("audio-a")
@@ -296,8 +310,8 @@ class RelayTest(unittest.TestCase):
         self.upstream.bad_range = True
         self.assertEqual(self.request("GET", path, token=token, headers={"Range": "bytes=0-2"})[0], 502)
         self.upstream.fail = True
-        for method, path, data in (("GET", path, None), ("POST", "/api/sync", {})):
-            status, _, body = self.request(method, path, token=token, data=data)
+        for method, endpoint, data in (("GET", path, None), ("POST", "/api/sync", {})):
+            status, _, body = self.request(method, endpoint, token=token, data=data)
             self.assertEqual(status, 502)
             self.assertNotIn(_BACKEND_PASSWORD, str(body))
 
@@ -389,15 +403,17 @@ class RelayTest(unittest.TestCase):
         second_client = Upstream()
         second_client.server_key = "other-server"
         second_client.username = "other-user"
-        with patch.object(melo_vault.navidrome.Client, "from_home", return_value=second_client):
-            with self.running() as server:
-                self.assertEqual(self.request("GET", "/api/state", token=first, server=server)[0], 401)
-                token = self.login(server=server)
-                self.assertEqual(self.request("GET", "/api/state", token=token, server=server)[2]["items"], [])
-                self.assertEqual(self.request("GET", self.audio_path("audio-a"), token=token, server=server)[0], 404)
-                self.assertEqual(self.request("GET", self.audio_path("foreign-id"), token=token, server=server)[0], 200)
-                self.assertEqual(second_client.streams, [("foreign-id", None)])
-                self.assertEqual(self.upstream.streams, [])
+        with (
+            patch.object(melo_vault.navidrome.Client, "from_home", return_value=second_client),
+            self.running() as server,
+        ):
+            self.assertEqual(self.request("GET", "/api/state", token=first, server=server)[0], 401)
+            token = self.login(server=server)
+            self.assertEqual(self.request("GET", "/api/state", token=token, server=server)[2]["items"], [])
+            self.assertEqual(self.request("GET", self.audio_path("audio-a"), token=token, server=server)[0], 404)
+            self.assertEqual(self.request("GET", self.audio_path("foreign-id"), token=token, server=server)[0], 200)
+            self.assertEqual(second_client.streams, [("foreign-id", None)])
+            self.assertEqual(self.upstream.streams, [])
 
     def test_empty_and_qq_only_catalogs_need_no_music_service(self):
         self.home.joinpath("navidrome.json").unlink()
