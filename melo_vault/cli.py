@@ -192,7 +192,7 @@ def register(subparsers) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from . import listening, mixes, navidrome, relay, runtime
+    from . import flow, listening, mixes, navidrome, relay, runtime
 
     try:
         parser = Parser(prog="melo", description="Melo Vault 个人音乐曲库")
@@ -200,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--json", action="store_true", help="以 JSON 输出")
         commands = parser.add_subparsers(required=True)
         register(commands)
-        for module in (navidrome, mixes, listening, runtime, relay):
+        for module in (navidrome, mixes, listening, runtime, flow, relay):
             module.register(commands)
         args = parser.parse_args(argv)
 

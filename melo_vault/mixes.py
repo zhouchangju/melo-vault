@@ -8,32 +8,26 @@ import stat
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from importlib.util import find_spec
 from pathlib import Path
 
-from . import catalog
+from . import catalog, listening
 from .db import transaction
-from .mix_spec import SCENES, MixSpec, canonical_scene, normalize, require_text
-from .mix_spec import parse as parse
+from .mix_rules import INSTRUMENTAL, feature_cue, scene_hint
+from .mix_spec import (
+    ENERGY_LABELS,
+    MixSpec,
+    PlaylistIndex,
+    canonical_scene,
+    normalize,
+    parse,
+    require_text,
+)
 
 _ACTION_SLOT = {
     "like": "preference", "dislike": "preference",
     "fit": "fit", "avoid": "fit", "snooze": "snooze", "skip": "skip",
 }
 _TEMPORARY_DAYS = {"snooze": 14, "skip": 2}
-_INSTRUMENTAL = {"instrumental", "纯音乐", "器乐", "器乐曲", "无人声"}
-_SCENE_TAGS = {
-    "coding": {"instrumental", "ambient", "lo-fi", "纯音乐", "氛围", "器乐"},
-    "focus": {"instrumental", "ambient", "lo-fi", "纯音乐", "氛围", "器乐"},
-    "study": {"instrumental", "ambient", "lo-fi", "纯音乐", "氛围", "器乐"},
-    "relax": {"ambient", "氛围", "舒缓", "轻音乐"},
-    "sleep": {"ambient", "氛围", "轻音乐", "助眠"},
-    "workout": {"edm", "dance", "电子舞曲", "运动", "健身"},
-    "calm": {"ambient", "氛围", "舒缓", "轻音乐"},
-    "sad": {"伤感", "忧伤", "sad"},
-    "happy": {"轻快", "快乐", "happy"},
-}
-_EVIDENCE_TABLES = {"mix_feedback", "mix_annotation"}
 
 
 def _table_exists(conn, name):
@@ -72,28 +66,13 @@ _PLAYLIST_FIELDS = ("include_history", "include_current", "exclude_history", "ex
 
 
 def _resolve_playlists(conn, spec):
-    result = {field: {} for field in _PLAYLIST_FIELDS}
-    if not any(getattr(spec, field) for field in result):
-        return result
-    rows = catalog.lists(conn, history=True)
-    known_ids = {row["playlist_id"] for row in rows}
-    lookup = defaultdict(set)
-    for row in rows:
-        lookup[normalize(row["name"])].add(row["playlist_id"])
-
-    for field, resolved in result.items():
-        for reference in getattr(spec, field):
-            if reference.startswith("id:"):
-                playlist_id = reference[3:]
-                if playlist_id not in known_ids:
-                    raise ValueError("找不到规则指定的 QQ 歌单 ID")
-            else:
-                matches = lookup[normalize(reference)]
-                if len(matches) != 1:
-                    raise ValueError("QQ 歌单名称未知或有重名，请用 melo lists --history 核对并指定 id:ID")
-                playlist_id = next(iter(matches))
-            resolved.setdefault(playlist_id, reference)
-    return result
+    index = PlaylistIndex(catalog.lists(conn, history=True)) if any(
+        getattr(spec, field) for field in _PLAYLIST_FIELDS
+    ) else None
+    return {
+        field: {index.resolve(reference, field.rsplit("_", 1)[1])[1] for reference in getattr(spec, field)}
+        for field in _PLAYLIST_FIELDS
+    }
 
 
 def _create_saved(conn):
@@ -111,7 +90,7 @@ def save(conn, name, spec) -> dict:
     stored = validated.json()
     with transaction(conn):
         for field, resolved in _resolve_playlists(conn, validated).items():
-            stored[field] = ["id:" + playlist_id for playlist_id in resolved]
+            stored[field] = ["id:" + playlist_id for playlist_id in sorted(resolved)]
         _create_saved(conn)
         conn.execute("""
             INSERT INTO mix_saved (name, spec_json) VALUES (?, ?)
@@ -199,27 +178,90 @@ def annotate(conn, key, *, tags=None, scene="", note="") -> dict:
                 note TEXT NOT NULL, recorded_at TEXT NOT NULL
             )
         """)
+        annotation_ids = []
         for tag in tags or ("",):
-            conn.execute("""
+            entry = conn.execute("""
                 INSERT INTO mix_annotation (track_key, scene, tag, note, recorded_at)
                 VALUES (?, ?, ?, ?, ?)
             """, (track["key"], scene, tag, note, recorded_at))
-    return {"ok": True, "key": track["key"], "scene": scene, "tags": list(tags), "note": note}
+            annotation_ids.append(entry.lastrowid)
+    return {
+        "ok": True, "key": track["key"], "scene": scene, "tags": list(tags), "note": note,
+        "annotation_ids": annotation_ids,
+    }
 
 
-def _rows_by_key(conn, table):
+def _feedback_rows(conn):
     rows = defaultdict(list)
-    if table in _EVIDENCE_TABLES and _table_exists(conn, table):
-        for row in conn.execute(f"SELECT * FROM {table}"):
+    if _table_exists(conn, "mix_feedback"):
+        for row in conn.execute("SELECT * FROM mix_feedback"):
             rows[row["track_key"]].append(dict(row))
     return rows
 
 
-def _signals(conn, tracks):
-    if find_spec(f"{__package__}.listening") is None:
-        return {}
-    from . import listening
+def _annotation_rows(conn, now):
+    rows = defaultdict(list)
+    if not _table_exists(conn, "mix_annotation"):
+        return rows
+    enabled = {}
+    if _table_exists(conn, "mix_annotation_status"):
+        for row in conn.execute("""
+            SELECT annotation_id, enabled FROM mix_annotation_status
+            WHERE recorded_at <= ? ORDER BY recorded_at, event_id
+        """, (now.isoformat(),)):
+            enabled[row["annotation_id"]] = bool(row["enabled"])
+    for row in conn.execute("""
+        SELECT * FROM mix_annotation WHERE recorded_at <= ? ORDER BY annotation_id
+    """, (now.isoformat(),)):
+        entry = dict(row) | {"enabled": enabled.get(row["annotation_id"], True), "source": "manual"}
+        rows[entry["track_key"]].append(entry)
+    return rows
 
+
+def annotations(conn, key, *, scene=None) -> list[dict]:
+    """List active and disabled annotations for this track and its aliases."""
+    scene = canonical_scene(scene) if scene is not None else None
+    with transaction(conn, write=False):
+        track = _resolve_track(conn, key)
+        rows = _annotation_rows(conn, datetime.now(UTC))
+    entries = [
+        entry for alias in _keys(track) for entry in rows[alias]
+        if scene is None or scene == entry["scene"]
+    ]
+    return sorted(entries, key=lambda entry: entry["annotation_id"])
+
+
+def set_annotation_enabled(conn, key, annotation_id, *, enabled) -> dict:
+    """Enable or disable one annotation without discarding its provenance."""
+    if type(annotation_id) is not int or not 1 <= annotation_id <= 2**63 - 1 or type(enabled) is not bool:
+        raise ValueError("需要有效的标注编号和启用状态")
+    with transaction(conn):
+        track = _resolve_track(conn, key)
+        now = datetime.now(UTC)
+        rows = _annotation_rows(conn, now)
+        entry = next((
+            entry for alias in _keys(track) for entry in rows[alias]
+            if entry["annotation_id"] == annotation_id
+        ), None)
+        if entry is None:
+            raise ValueError("找不到此曲目的标注")
+        if entry["enabled"] != enabled:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS mix_annotation_status (
+                    event_id INTEGER PRIMARY KEY,
+                    annotation_id INTEGER NOT NULL REFERENCES mix_annotation(annotation_id),
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                    recorded_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                INSERT INTO mix_annotation_status (annotation_id, enabled, recorded_at)
+                VALUES (?, ?, ?)
+            """, (annotation_id, enabled, now.isoformat()))
+    return {"ok": True, "key": track["key"], "annotation_id": annotation_id, "enabled": enabled}
+
+
+def _signals(conn, tracks):
     return {
         server: listening.signals(conn, server)
         for server in sorted({track["server_key"] for track in tracks if track["server_key"]})
@@ -237,6 +279,7 @@ class Evidence:
     features: set[tuple[str, str]]
     annotations: list[dict]
     feedback: list[dict]
+    feature_feedback: list[dict]
     last_played: datetime | None
     plays: int
     early_stops: int
@@ -246,13 +289,17 @@ class Evidence:
     liked: bool
 
     @classmethod
-    def collect(cls, track, signals, feedback_rows, annotation_rows, scene, now):
+    def collect(cls, track, signals, feedback_rows, annotation_rows, spec, now):
         aliases = _keys(track)
-        scopes = {"", scene}
+        scopes = {"", spec.scene}
+        feature_scopes = set(spec.energy_sequence)
+        if spec.prefer_less_vocals:
+            feature_scopes.add("less_vocals")
+        accepted_scopes = scopes | feature_scopes
         feedback = {}
         for key in aliases:
             for row in feedback_rows[key]:
-                if row["scene"] not in scopes or _timestamp(row["recorded_at"]) > now:
+                if row["scene"] not in accepted_scopes or _timestamp(row["recorded_at"]) > now:
                     continue
                 slot = (row["scene"], row["slot"])
                 if slot not in feedback or row["recorded_at"] > feedback[slot]["recorded_at"]:
@@ -262,10 +309,8 @@ class Evidence:
             if not row["expires_at"] or _timestamp(row["expires_at"]) > now
         ]
         annotations = [
-            {name: row[name] for name in ("track_key", "scene", "tag", "note", "recorded_at")}
-            | {"source": "manual"}
-            for key in aliases for row in annotation_rows[key]
-            if row["scene"] in scopes and _timestamp(row["recorded_at"]) <= now
+            row for key in aliases for row in annotation_rows[key]
+            if row["scene"] in scopes and row["enabled"]
         ]
         artists = {normalize(value) for value in track["artists"]}
         genres = {
@@ -287,12 +332,13 @@ class Evidence:
             else bool(track["liked"] or track["starred"])
         )
         return cls(
-            track, memberships, {normalize(row["name"]) for row in history},
+            track, memberships, {row["name"] for row in history},
             artists, genres, tags,
             {("歌手", value) for value in artists}
             | {("流派", value) for value in genres}
             | {("标签", value) for value in tags},
-            annotations, active, last_played,
+            annotations, [row for row in active if row["scene"] in scopes],
+            [row for row in active if row["scene"] in feature_scopes], last_played,
             max(track["play_count"] or 0, signal.get("plays") or 0),
             signal.get("early_stops") or 0, listening_seen,
             min((_timestamp(row["snapshot_at"]) for row in history), default=None),
@@ -300,21 +346,24 @@ class Evidence:
         )
 
 
+def _preference_weight(item):
+    return (
+        float(item.liked) + max(0, (item.track["rating"] or 0) - 3) * 0.5
+        + max(({"fit": 2.0, "like": 1.0}.get(row["action"], 0.0) for row in item.feedback), default=0.0)
+    )
+
+
 def _profile(evidence, scene):
     totals = defaultdict(float)
     counts = Counter()
     for item in evidence:
-        weight = float(item.liked) + max(0, (item.track["rating"] or 0) - 3) * 0.5
-        weight += max(
-            (2.0 if row["action"] == "fit" else 1.0 if row["action"] == "like" else 0.0
-             for row in item.feedback), default=0.0,
-        )
         if _blocked(item, scene):
             continue
+        weight = _preference_weight(item)
         for feature in item.features:
             totals[feature] += weight
             counts[feature] += 1
-    return {feature: total / (counts[feature] + 2) for feature, total in totals.items()}
+    return {feature: (total, counts[feature]) for feature, total in totals.items()}
 
 
 def _blocked(item, scene):
@@ -330,9 +379,9 @@ def _matches(item, spec, playlists, now):
     if spec.keys and not set(spec.keys).intersection((*_keys(item.track), item.track["qq_mid"])):
         return False
     for scope, observed in item.memberships.items():
-        if playlists[f"include_{scope}"].keys() - observed:
+        if playlists[f"include_{scope}"] - observed:
             return False
-        if playlists[f"exclude_{scope}"].keys() & observed:
+        if playlists[f"exclude_{scope}"] & observed:
             return False
     for field, observed in (
         ("titles", {normalize(item.track["title"])}),
@@ -343,11 +392,11 @@ def _matches(item, spec, playlists, now):
         exclude = set(map(normalize, getattr(spec, f"exclude_{field}")))
         if (include and not include & observed) or exclude & observed:
             return False
-    if spec.instrumental_only and not (item.tags | item.genres) & _INSTRUMENTAL:
+    if spec.instrumental_only and not (item.tags | item.genres) & INSTRUMENTAL:
         return False
-    if spec.exclude_recent_days and item.last_played:
-        if item.last_played >= now - timedelta(days=spec.exclude_recent_days):
-            return False
+    if (spec.exclude_recent_days and item.last_played
+            and item.last_played >= now - timedelta(days=spec.exclude_recent_days)):
+        return False
     return not _blocked(item, spec.scene)
 
 
@@ -367,15 +416,14 @@ def _score(item, spec, playlists, profile, now):
         reasons.append(reason)
 
     for scope, description in (("current", "当前歌单"), ("history", "历史歌单")):
-        matches = set(playlists[f"include_{scope}"]).intersection(item.memberships[scope])
+        matches = playlists[f"include_{scope}"] & item.memberships[scope]
         names = sorted({row["name"] for row in track["memberships"][scope] if row["playlist_id"] in matches})
         if names:
             reasons.append(f"{description}归属 · {'、'.join(names)}")
-    preferred = playlists["prefer_history"].keys() & item.memberships["history"]
+    preferred = playlists["prefer_history"] & item.memberships["history"]
     if preferred:
         names = sorted({row["name"] for row in track["memberships"]["history"] if row["playlist_id"] in preferred})
         add(4.0, f"参考历史收藏 · {'、'.join(names)}")
-        scene_evidence = bool(spec.scene)
 
     for field, observed, label in (
         ("titles", {normalize(track["title"])}, "歌名（保留版本标记）"),
@@ -389,7 +437,7 @@ def _score(item, spec, playlists, profile, now):
     if spec.keys:
         reasons.append("匹配指定曲目版本")
     if spec.instrumental_only:
-        if item.tags & _INSTRUMENTAL:
+        if item.tags & INSTRUMENTAL:
             reasons.append("纯音乐依据 · 手工标签")
         else:
             reasons.append("纯音乐依据 · 曲库流派标签")
@@ -438,23 +486,21 @@ def _score(item, spec, playlists, profile, now):
             add(-2.0, "按手工跳过反馈暂时降序")
 
     if spec.scene:
-        scene_words = set(SCENES.get(spec.scene, (spec.scene,)))
-        if scene_words & item.tags or any(row["scene"] for row in item.annotations):
-            add(3.0, "手工场景标注")
-            scene_evidence = True
-        elif any(
-            word in name if not word.isascii() else re.search(rf"\b{re.escape(word)}\b", name)
-            for word in scene_words for name in item.historical_names
-        ):
-            add(2.4, "曾收藏在与该场景名称相关的 QQ 歌单，可能适合")
-            scene_evidence = True
-        elif (item.genres | item.tags) & _SCENE_TAGS.get(spec.scene, set()):
-            add(1.9, "流派或标签和场景有一定关联，可能适合")
+        weight, reason = scene_hint(
+            spec.scene, item.tags, item.genres, item.historical_names,
+            scoped_annotation=any(row["scene"] for row in item.annotations),
+        )
+        if weight:
+            add(weight, reason)
             scene_evidence = True
         if not scene_evidence:
             reasons.append("场景适配未知")
 
-    affinities = [(profile.get(feature, 0.0), feature) for feature in item.features]
+    own_weight = _preference_weight(item)
+    affinities = []
+    for feature in item.features:
+        total, count = profile[feature]
+        affinities.append(((total - own_weight) / (count + 1), feature))
     affinity, (label, value) = max(affinities, default=(0.0, ("", "")))
     if affinity > 0:
         add(min(affinity, 2.5), f"与已有偏好共享{label}「{value}」")
@@ -479,13 +525,24 @@ def _rotation(seed, key):
     return int.from_bytes(hashlib.sha256(f"{seed}\0{key}".encode()).digest()[:4]) / 2**32
 
 
-def _select(candidates, evidence, spec):
+_PHASES = ("前半段", "后半段")
+
+
+def _cue_reason(prefix, cue):
+    return f"{prefix}{cue.label}" + (f" · {cue.reason}" if cue.reason else "")
+
+
+def _select(candidates, evidence, cues, spec):
     artist_counts = Counter()
     target = spec.target_minutes * 60 if spec.target_minutes else None
     selected = []
     total = 0.0
+    phase_evidence = [[], []]
     while candidates and len(selected) < spec.limit:
         available = candidates
+        phase = None
+        if spec.energy_sequence:
+            phase = int(total >= target / 2)
         if target is not None:
             remaining = target - total
             available = [
@@ -500,23 +557,41 @@ def _select(candidates, evidence, spec):
                 if closest is None or abs(remaining - closest["duration"]) >= remaining:
                     break
                 available = [closest]
-        best = max(available, key=lambda row: (
-            row["score"] - 1.25 * max(
-                (artist_counts[artist] for artist in evidence[row["key"]].artists), default=0
-            ),
-            row["tie_break"],
-            row["key"],
-        ))
-        repeated = max((artist_counts[artist] for artist in evidence[best["key"]].artists), default=0)
-        best["score"] = round(best["score"] - 1.25 * repeated, 3)
-        if repeated:
-            best["reasons"].append("优先让不同歌手进入前面的选曲")
+            if phase == 0:
+                fitting = [row for row in available if row["duration"] <= target / 2 - total]
+                available = fitting or available
+        feature = spec.energy_sequence[phase] if phase is not None else None
+
+        def rank(row, feature=feature):
+            repeated = max((artist_counts[artist] for artist in evidence[row["key"]].artists), default=0)
+            energy = cues[row["key"]][feature].weight * 2 if feature else 0.0
+            return row["score"] + energy - 1.25 * repeated, row["tie_break"], row["key"]
+
+        best = max(available, key=rank)
+        ranked_score, _, _ = rank(best)
+        best["score"] = round(ranked_score, 3)
+        if any(artist_counts[artist] for artist in evidence[best["key"]].artists):
+            best["reasons"].append("同一歌手已选入，本首排序下调")
+        if feature:
+            cue = cues[best["key"]][feature]
+            phase_evidence[phase].append(cue)
+            best["reasons"].append(_cue_reason(f"{_PHASES[phase]}{ENERGY_LABELS[feature]}偏好 · ", cue))
         del best["tie_break"]
         candidates.remove(best)
         selected.append(best)
         artist_counts.update(evidence[best["key"]].artists)
         total += best["duration"] or 0
-    return selected, total
+    return selected, total, phase_evidence
+
+
+def collect_evidence(conn, tracks, spec, now):
+    signals = _signals(conn, tracks)
+    feedback_rows = _feedback_rows(conn)
+    annotation_rows = _annotation_rows(conn, now)
+    return {
+        track["key"]: Evidence.collect(track, signals, feedback_rows, annotation_rows, spec, now)
+        for track in tracks
+    }
 
 
 def generate(conn, spec, *, now=None) -> dict:
@@ -528,27 +603,36 @@ def generate(conn, spec, *, now=None) -> dict:
     with transaction(conn, write=False):
         tracks = catalog.tracks(conn)
         playlists = _resolve_playlists(conn, spec)
-        all_signals = _signals(conn, tracks)
-        feedback_rows = _rows_by_key(conn, "mix_feedback")
-        annotation_rows = _rows_by_key(conn, "mix_annotation")
-
-    evidence = {
-        track["key"]: Evidence.collect(track, all_signals, feedback_rows, annotation_rows, spec.scene, now)
-        for track in tracks
-    }
+        evidence = collect_evidence(conn, tracks, spec, now)
     profile = _profile(evidence.values(), spec.scene)
-    rotating = spec.mode in {"discover", "old"}
+    rotating = spec.mode in {"discover", "old", "random"}
     seed = spec.seed or (now.date().isoformat() if rotating else "")
     candidates = []
     scene_evidence_by_key = {}
+    features = set(spec.energy_sequence)
+    if spec.prefer_less_vocals:
+        features.add("less_vocals")
+    cues = {}
     for item in evidence.values():
         if not _matches(item, spec, playlists, now):
             continue
         track = item.track
         score, reasons, scene_evidence = _score(item, spec, playlists, profile, now)
         tie_break = _rotation(seed, track["key"]) if seed else 0.0
-        if rotating:
+        if spec.mode == "random":
+            score += 8 * tie_break
+            reasons.append("加入随机轮换分")
+        elif rotating:
             score += tie_break * 0.9
+        cues[track["key"]] = {
+            feature: feature_cue(feature, item.tags, item.genres, item.historical_names, item.feature_feedback)
+            for feature in features
+        }
+        if spec.prefer_less_vocals:
+            voice = cues[track["key"]]["less_vocals"]
+            score += voice.weight
+            prefix = "人声" if not voice.weight else "少人声偏好 · "
+            reasons.append(_cue_reason(prefix, voice))
         scene_evidence_by_key[track["key"]] = scene_evidence
         candidates.append({
             **{name: track[name] for name in ("key", "title", "artists", "album", "nav_id", "duration")},
@@ -560,7 +644,7 @@ def generate(conn, spec, *, now=None) -> dict:
     unknown_duration = sum(not row["duration"] for row in candidates)
     unknown_play_time = sum(evidence[row["key"]].last_played is None for row in candidates)
     had_candidates = bool(candidates)
-    items, total = _select(candidates, evidence, spec)
+    items, total, phase_evidence = _select(candidates, evidence, cues, spec)
     warnings = []
     if not tracks:
         warnings.append("曲库还没有曲目")
@@ -570,6 +654,8 @@ def generate(conn, spec, *, now=None) -> dict:
         warnings.append("没有可用于本次时长目标的曲目")
     if spec.scene and items and not any(scene_evidence_by_key[row["key"]] for row in items):
         warnings.append("本次候选没有该场景的适配证据，排序参考已有个人偏好")
+    if spec.mode == "old" and items and not any(evidence[row["key"]].old_since for row in items):
+        warnings.append("入选曲目缺少 QQ 收藏历史，按现有偏好和轮换顺序选曲")
     missing = sum(not row["playable"] for row in items)
     if missing:
         warnings.append(f"{missing} 首当前没有可用音源")
@@ -580,6 +666,19 @@ def generate(conn, spec, *, now=None) -> dict:
             warnings.append(f"{unknown_duration} 首候选缺时长，未参与时长目标")
         if abs(total - spec.target_minutes * 60) >= 1:
             warnings.append(f"目标 {spec.target_minutes:g} 分钟，选出约 {total / 60:.1f} 分钟已知时长")
+    if spec.prefer_less_vocals:
+        voice_cues = [cues[row["key"]]["less_vocals"] for row in items]
+        unknown = sum(not cue.weight for cue in voice_cues)
+        if unknown:
+            warnings.append(f"{unknown} 首入选曲目人声信息未知")
+        if not any(cue.weight > 0 for cue in voice_cues):
+            warnings.append("入选曲目中没有支持少人声偏好的线索")
+    for phase, feature, observed in zip(_PHASES, spec.energy_sequence, phase_evidence):
+        if not any(cue.weight > 0 for cue in observed):
+            warnings.append(f"{phase}缺少支持{ENERGY_LABELS[feature]}偏好的线索")
+        unknown = sum(not cue.weight for cue in observed)
+        if unknown:
+            warnings.append(f"{phase}有 {unknown} 首曲目的能量信息未知")
     return {"spec": spec.json(), "items": items, "warnings": warnings}
 
 
@@ -639,6 +738,32 @@ def _render_mix(result):
     return "\n".join(lines)
 
 
+def _annotation_command(args, conn):
+    if args.enable is not None or args.disable is not None:
+        if args.tag or args.note or args.scene:
+            raise ValueError("启用或停用标注只需曲目标识和标注编号")
+        enabled = args.enable is not None
+        return set_annotation_enabled(conn, args.key, args.enable if enabled else args.disable, enabled=enabled)
+    return annotate(conn, args.key, tags=args.tag, scene=args.scene, note=args.note)
+
+
+def _render_annotation(result):
+    if "enabled" in result:
+        state = "启用" if result["enabled"] else "停用"
+        return f"已{state}标注 · {result['key']} · #{result['annotation_id']}"
+    identifiers = "、".join(f"#{entry}" for entry in result["annotation_ids"])
+    return f"已保存标注 · {result['key']} · {identifiers}"
+
+
+def _render_annotations(entries):
+    lines = []
+    for entry in entries:
+        state = "启用" if entry["enabled"] else "停用"
+        details = " · ".join(filter(None, (entry["scene"], entry["tag"], entry["note"])))
+        lines.append(f"#{entry['annotation_id']} [{state}] {details}")
+    return "\n".join(lines) or "暂无标注"
+
+
 def register(subparsers) -> None:
     """Register mix selection, saved rules, and local annotations with the CLI."""
     def command(parsers, name, label, handler, renderer):
@@ -676,11 +801,20 @@ def register(subparsers) -> None:
     entry.add_argument("--note", default="")
 
     annotation = command(
-        subparsers, "annotate", "为曲目保存标签和备注",
-        lambda args, conn: annotate(conn, args.key, tags=args.tag, scene=args.scene, note=args.note),
-        lambda result: f"已保存标注 · {result['key']}",
+        subparsers, "annotate", "新增、停用或启用曲目标注",
+        _annotation_command, _render_annotation,
     )
     annotation.add_argument("key")
     annotation.add_argument("--tag", action="append", default=[])
     annotation.add_argument("--scene", default="")
     annotation.add_argument("--note", default="")
+    status = annotation.add_mutually_exclusive_group()
+    status.add_argument("--disable", type=int, metavar="ID", help="停用已有标注")
+    status.add_argument("--enable", type=int, metavar="ID", help="重新启用已有标注")
+
+    annotation_list = command(
+        subparsers, "annotations", "列出曲目标注和编号",
+        lambda args, conn: annotations(conn, args.key, scene=args.scene), _render_annotations,
+    )
+    annotation_list.add_argument("key")
+    annotation_list.add_argument("--scene")

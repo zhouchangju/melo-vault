@@ -1,16 +1,13 @@
 import argparse
 import json
-import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from melo_vault import catalog, db, mixes
 from tests.test_catalog import child, playlist, snapshot, song
-
 
 NOW = datetime(2026, 2, 7, tzinfo=UTC)
 
@@ -93,6 +90,82 @@ class MixTest(unittest.TestCase):
         self.assertTrue(any("参考历史收藏" in reason for reason in result["items"][0]["reasons"]))
         self.assertTrue(any("缺少播放时间" in warning for warning in result["warnings"]))
 
+    def test_historical_fallback_reused_names_and_saved_rules(self):
+        self.import_snapshot(snapshot("early", playlists=[
+            playlist("archived", "旧日练习"), playlist("old", "合唱备选"), playlist("year", "1999"),
+            playlist("new", "原名"),
+        ], songs=[
+            song("one", lists=("archived", "old", "year")), song("two", lists=("archived",)),
+        ]))
+        self.import_snapshot(snapshot("latest", when="2026-02-02T00:00:00Z", playlists=[
+            playlist("new", "合唱备选"), playlist("except", "新计划"), playlist("liked", liked=True),
+        ], songs=[
+            song("one", lists=("liked",)), song("two", lists=("liked", "except")),
+            song("three", lists=("liked", "new")),
+        ]))
+        result = self.results(mixes.parse(self.conn, "从「旧日练习」挑出我喜欢、但没放进「新计划」的歌"))
+        self.assertEqual([item["key"] for item in result["items"]], ["qq:one"])
+        self.assertEqual(result["spec"]["include_history"], ["id:archived"])
+        self.assertEqual(result["spec"]["include_current"], [])
+        self.assertIn("历史歌单归属 · 旧日练习", result["items"][0]["reasons"])
+        self.assertEqual(self.keys(mixes.parse(self.conn, "从当前的「旧日练习」挑我喜欢的")), [])
+        self.assertEqual(self.keys({"include_current": ["旧日练习"]}), [])
+        self.assertEqual(
+            set(self.keys({"include_history": ["旧日练习"], "exclude_current": ["旧日练习"]})),
+            {"qq:one", "qq:two"},
+        )
+        self.assertEqual(self.keys(mixes.parse(self.conn, "从「合唱备选」挑我喜欢的")), ["qq:three"])
+        self.assertEqual(self.keys(mixes.parse(self.conn, "从以前的「1999」只挑我喜欢的")), ["qq:one"])
+        history = mixes.parse(self.conn, "从以前的「合唱备选」只挑我喜欢的")
+        self.assertEqual(self.keys(history), ["qq:one"])
+        self.assertEqual(self.keys({"include_history": ["id:new"]}), ["qq:three"])
+        mixes.save(self.conn, "历史方案", history)
+        self.import_snapshot(snapshot("renamed", when="2026-02-04T00:00:00Z", playlists=[
+            playlist("new", "合唱现用"), playlist("liked", liked=True),
+        ], songs=[song("one", lists=("liked",)), song("four", lists=("new", "liked"))]))
+        self.assertEqual(self.keys(mixes.load(self.conn, "历史方案")), ["qq:one"])
+
+    def test_empty_current_playlist_does_not_fall_back_to_history(self):
+        self.import_snapshot(snapshot())
+        self.import_snapshot(snapshot("empty", when="2026-02-04T00:00:00Z", songs=[]))
+        result = self.results(mixes.parse(self.conn, "从「练习」选歌"))
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["spec"]["include_current"], ["id:list-a"])
+
+    def test_historical_collision_needs_an_id_but_current_name_is_unique(self):
+        self.import_snapshot(snapshot("early", playlists=[playlist("old"), playlist("new")], songs=[
+            song("one", lists=("old",)), song("two", lists=("new",)),
+        ]))
+        self.import_snapshot(snapshot("latest", when="2026-02-02T00:00:00Z",
+                                      playlists=[playlist("new")], songs=[song("two", lists=("new",))]))
+        with self.assertRaises(ValueError):
+            mixes.parse(self.conn, "从以前的「练习」选歌")
+        self.assertEqual(self.keys(mixes.parse(self.conn, "从当前的「练习」选歌")), ["qq:two"])
+        self.assertEqual(self.keys(mixes.parse(self.conn, "从以前的「id:old」选歌")), ["qq:one"])
+
+    def test_casual_requests_use_exact_catalog_entities_and_keep_small_limits(self):
+        self.import_snapshot(snapshot(playlists=[playlist("list-a", "收集册")]))
+        self.add_nav(
+            child("one", title="深蓝", artist="合成乐手"),
+            child("two", title="微光", artist="合成乐手"),
+            child("title", title="一首旧收藏里的歌"),
+            child("prefix", title="来不及的告白"),
+            *(child(f"extra-{index}", title=f"额外曲目{index}") for index in range(8)),
+        )
+        for raw, count in (("随便来几首", 5), ("来几首经典老歌", 5), ("我想听一首合成乐手", 1)):
+            with self.subTest(raw=raw):
+                self.assertEqual(len(self.keys(mixes.parse(self.conn, raw))), count)
+        self.assertEqual(set(self.keys(mixes.parse(self.conn, "合成乐手"))), {self.key("one"), self.key("two")})
+        self.assertEqual(self.keys(mixes.parse(self.conn, "深蓝")), [self.key("one")])
+        self.assertEqual(self.keys(mixes.parse(self.conn, "一首旧收藏里的歌")), [self.key("title")])
+        self.assertEqual(self.keys(mixes.parse(self.conn, "来不及的告白")), [self.key("prefix")])
+        self.assertEqual(self.keys(mixes.parse(self.conn, "收集册")), ["qq:mid-a"])
+        drive = mixes.parse(self.conn, "给我来一些适合晚上开车的歌")
+        self.assertEqual(drive["scene"], "night_drive")
+        for raw in ("不要合成乐手", "我想听一首合成乐手但不要鼓", "别随便来几首", "今晚开车的歌，但必须无鼓"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                mixes.parse(self.conn, raw)
+
     def test_coding_instrumental_minutes_unknown_duration_and_no_acoustic_guess(self):
         self.add_nav(
             child("known", title="有流派", genre="Instrumental", duration=1799, path="/private/song"),
@@ -106,6 +179,65 @@ class MixTest(unittest.TestCase):
         self.assertTrue(any("缺时长" in warning for warning in result["warnings"]))
         self.assertIn("纯音乐依据 · 曲库流派标签", result["items"][0]["reasons"])
         self.assertNotIn("/private/song", json.dumps(result))
+
+    def test_history_only_supports_soft_scene_and_voice_reasons(self):
+        self.import_snapshot(snapshot("early", playlists=[playlist("ambient", "器乐与氛围")],
+                                      songs=[song(lists=("ambient",))]))
+        self.import_snapshot(snapshot("latest", when="2026-02-02T00:00:00Z", playlists=[], songs=[]))
+        self.add_nav(
+            child("unknown", title="未知曲目"),
+            child("file", title="看起来像器乐", path="/private/纯音乐.mp3"),
+        )
+        result = self.results({"scene": "coding", "prefer_less_vocals": True})
+        item = result["items"][0]
+        self.assertEqual(item["key"], "qq:mid-a")
+        self.assertTrue(any("器乐与氛围" in reason and "线索" in reason for reason in item["reasons"]))
+        self.assertTrue(any("人声信息未知" in warning for warning in result["warnings"]))
+        self.assertEqual(self.keys({"instrumental_only": True}), [])
+        self.assertTrue(all("人声信息未知" in item["reasons"] for item in result["items"][1:]))
+
+    def test_timed_coding_sequence_and_json_use_voice_and_energy_evidence(self):
+        self.add_nav(
+            *(child(f"bright-{index}", title=f"亮曲 {index}", artist=f"甲 {index}", duration=240, genre="EDM")
+              for index in range(15)),
+            *(child(f"steady-{index}", title=f"缓曲 {index}", artist=f"乙 {index}", duration=240, genre="Ambient")
+              for index in range(15)),
+            child("voice", title="已标注为人声", duration=240, userRating=5),
+            child("missing-time", title="时长未知", genre="Ambient"),
+        )
+        mixes.annotate(self.conn, self.key("voice"), tags=["人声"], scene="coding")
+        for index in range(15):
+            mixes.annotate(self.conn, self.key(f"bright-{index}"), tags=["少人声"], scene="coding")
+            mixes.feedback(self.conn, self.key(f"steady-{index}"), "fit", scene="less_vocals")
+        now = datetime.now(UTC)
+        raw = "给我生成一个两小时的编程歌单，尽量少人声，前半段提神，后半段平稳"
+        spec = mixes.parse(self.conn, raw)
+        alternate = {"scene": "coding", "target_minutes": 120, "prefer_less_vocals": True,
+                     "energy_sequence": ["energizing", "steady"]}
+        result = self.results(spec, now=now)
+        self.assertEqual(result, self.results(alternate, now=now))
+        self.assertEqual(sum(row["duration"] for row in result["items"]), 7200)
+        self.assertTrue(all(row["nav_id"].startswith("bright-") for row in result["items"][:15]))
+        self.assertTrue(all(row["nav_id"].startswith("steady-") for row in result["items"][15:]))
+        self.assertTrue(any("前半段" in reason for reason in result["items"][0]["reasons"]))
+        self.assertTrue(any("后半段" in reason for reason in result["items"][-1]["reasons"]))
+        self.assertTrue(any("缺时长" in warning for warning in result["warnings"]))
+        self.assertEqual(self.keys({"instrumental_only": True}, now=now), [])
+
+    def test_timed_coding_reports_insufficient_or_unknown_evidence(self):
+        self.add_nav(child("unknown", duration=200), child("missing"))
+        result = self.results({
+            "scene": "coding", "target_minutes": 120, "prefer_less_vocals": True,
+            "energy_sequence": ["energizing", "steady"], "limit": 1,
+        })
+        self.assertEqual([row["nav_id"] for row in result["items"]], ["unknown"])
+        for hint in ("人声信息未知", "前半段", "后半段", "缺时长", "目标 120"):
+            self.assertTrue(any(hint in warning for warning in result["warnings"]), hint)
+        for raw in ("两小时编程歌单，必须少人声", "两小时编程歌单，前半段提神，后半段不能有鼓"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                mixes.parse(self.conn, raw)
+        with self.assertRaises(ValueError):
+            self.results({"energy_sequence": ["energizing", "steady"]})
 
     def test_exact_versions_album_genre_artist_and_count(self):
         self.add_nav(
@@ -171,6 +303,43 @@ class MixTest(unittest.TestCase):
         self.conn.rollback()
         self.assertEqual(self.keys({"liked_only": True}, now=now), ["qq:mid-a"])
 
+    def test_preference_reasons_require_other_eligible_recordings(self):
+        self.add_nav(
+            child("preferred", title="收藏曲目", artist="合成乐队", starred=True),
+            child("related", title="同乐队曲目", artist="合成乐队"),
+        )
+        preferred, related = self.key("preferred"), self.key("related")
+        reasons = {row["key"]: row["reasons"] for row in self.results({})["items"]}
+        self.assertFalse(any("共享歌手" in reason for reason in reasons[preferred]))
+        self.assertTrue(any("共享歌手" in reason for reason in reasons[related]))
+        mixes.feedback(self.conn, preferred, "dislike", scene="coding")
+        mixes.annotate(self.conn, preferred, tags=["器乐"], scene="coding")
+        now = datetime.now(UTC)
+        rows = self.results({"scene": "coding"}, now=now)["items"]
+        self.assertEqual([row["key"] for row in rows], [related])
+        self.assertFalse(any("共享歌手" in reason for reason in rows[0]["reasons"]))
+        other_scene = {row["key"]: row for row in self.results({"scene": "study"}, now=now)["items"]}
+        self.assertEqual(other_scene[preferred]["annotations"], [])
+        self.assertTrue(any("共享歌手" in reason for reason in other_scene[related]["reasons"]))
+
+    def test_annotation_correction_is_reversible_and_keeps_note_and_alias(self):
+        self.add_nav(child("nav-a"))
+        alias = self.key("nav-a")
+        mixes.annotate(self.conn, alias, tags=["器乐"], note="原始备注")
+        recorded = datetime.now(UTC)
+        self.import_snapshot(snapshot())
+        self.add_nav(child("nav-a"))
+        key = "qq:mid-a"
+        entries = mixes.annotations(self.conn, key)
+        annotation_id = entries[0]["annotation_id"]
+        mixes.set_annotation_enabled(self.conn, key, annotation_id, enabled=False)
+        self.assertEqual(self.keys({"instrumental_only": True}, now=datetime.now(UTC)), [])
+        self.assertEqual(self.keys({"instrumental_only": True}, now=recorded), [key])
+        entry = mixes.annotations(self.conn, key)[0]
+        self.assertEqual((entry["enabled"], entry["track_key"], entry["note"]), (False, alias, "原始备注"))
+        mixes.set_annotation_enabled(self.conn, alias, annotation_id, enabled=True)
+        self.assertEqual(self.keys({"instrumental_only": True}, now=datetime.now(UTC)), [key])
+
     def test_temporary_feedback_expires_and_other_scenes_remain_visible(self):
         self.add_nav(child())
         key = self.key("nav-a")
@@ -186,12 +355,10 @@ class MixTest(unittest.TestCase):
 
     def test_listening_and_backend_counts_are_not_summed_and_early_stop_fades(self):
         self.add_nav(child("nav-a", playCount=7, played="2026-01-01T00:00:00Z"))
-        listening = SimpleNamespace(signals=lambda conn, server: {
+        signals = {
             "nav-a": {"last_seen": "2026-02-06T00:00:00Z", "plays": 4, "early_stops": 2}
-        })
-        with (patch("melo_vault.mixes.find_spec", return_value=object()),
-              patch.dict(sys.modules, {"melo_vault.listening": listening}),
-              patch("melo_vault.listening", listening, create=True)):
+        }
+        with patch("melo_vault.listening.signals", return_value=signals):
             row = self.results({})["items"][0]
             self.assertIn("已记录播放 7 次", row["reasons"])
             self.assertTrue(any("早停信号" in reason for reason in row["reasons"]))
@@ -289,7 +456,10 @@ class MixTest(unittest.TestCase):
         self.assertTrue(invoke("mixes", "show", "曲库方案")[1]["instrumental_only"])
         self.assertEqual(invoke("mixes", "run", "曲库方案")[1], invoke("mix", "--name", "曲库方案")[1])
         key = self.key("example")
-        self.assertTrue(invoke("annotate", key, "--tag", "编程")[1]["ok"])
+        annotation_id = str(invoke("annotate", key, "--tag", "编程")[1]["annotation_ids"][0])
+        self.assertTrue(invoke("annotations", key)[1][0]["enabled"])
+        self.assertFalse(invoke("annotate", key, "--disable", annotation_id)[1]["enabled"])
+        self.assertTrue(invoke("annotate", key, "--enable", annotation_id)[1]["enabled"])
         self.assertTrue(invoke("feedback", key, "fit", "--scene", "coding")[1]["ok"])
         rule = self.root / "mix.json"
         rule.write_text('{"limit": 1, "limit": 2}')
