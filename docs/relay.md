@@ -18,14 +18,19 @@ JellyBox 负责日常播放和离线。这个页面只在同一个用户的浏�
 | --- | --- | --- |
 | POST /api/login | password | {"ok":true} |
 | POST /api/logout | {} | {"ok":true} |
-| GET /api/home | 无 | {"tracks":整数,"playable":整数,"mixes":["歌单名"],"items":[可播放条目，最多 40 首]} |
+| GET /api/home | 无 | {"tracks":整数,"playable":整数,"mixes":["歌单名"],"items":[可播放条目，最多 100 首]} |
 | POST /api/mix | text、name、spec 三选一。传 playable_only=true 时按当前账号的可播曲目重选。limit 最高 100 且不突破规则上限。只传 playable_only=true 时默认列出 20 首 | items、warnings、scene、playable_count。使用规则时另含解析后的 spec 和 can_rerank |
 | POST /api/mixes/save | name、spec，使用上次预览返回的规则 | name、spec、mixes。仅保存本地规则，同名返回 409 |
-| POST /api/feedback | key、action，可选 scene、days、note。动作 like、dislike、avoid、fit、snooze、reset | {"ok":true} |
+| POST /api/preferences | keys 含最多 100 个当前曲库的曲目键。scene 是场景名或空字符串 | {"states":{"曲目键":{"global":["like"],"scene":["fit"]}}} |
+| POST /api/feedback | key、action，可选 scene、days、note。动作 like、dislike、avoid、fit、snooze、reset。除 reset 外可传布尔值 enabled | 省略 enabled 时返回 {"ok":true}。传入时返回 {"ok":true,"removed":布尔值} |
 | POST /api/sync | {} | 和 GET /api/home 一致。只同步 Navidrome 和本地事件，不修改远端歌单 |
 | GET 或 HEAD /api/audio?key=... | 可播放的曲目 key。可带队列条目的 nav_id 来校验录音，支持单段 Range | 只传输同一后端的受控音频，支持 206、Content-Range、Content-Type、Content-Length、Accept-Ranges，处理 416 |
 | GET /api/state | 无 | 当前会话对象 |
 | POST /api/transport | 下方的播放动作 | 执行后的会话对象。播放记录上报失败时可附带 `reporting_warning`。陈旧操作返回 409 和 {"error":"播放已转移","state":会话对象} |
+
+`/api/preferences` 仅返回当前有效的手动反馈动作。每个请求键都有 `global` 和 `scene` 数组。传空场景时，`scene` 数组为空。当前账号中关联到 QQ 曲目的 Navidrome 键仍可用于查询和修改反馈。批量查询包含曲库不可见的曲目键时，整个请求返回 404。
+
+`enabled: true` 保留已生效的同一反馈及其备注和有效期。设置 `dislike` 会替换同一场景里的 `like`，`fit` 和 `avoid` 同样互斥。`enabled: false` 仅当这个动作当前生效时才撤回它，同时清理这首录音在同一场景下、同一类反馈的旧值，避免之前被覆盖的评价重新生效。`removed` 表示是否撤销成功。`reset` 清除指定场景内的手动反馈，空场景表示全局。
 
 ## 播放会话
 

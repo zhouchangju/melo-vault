@@ -15,6 +15,7 @@ const blank = () => ({
 let signedIn = false;
 let session = 0;
 let device = "";
+let deviceLabel = defaultLabel;
 let state = blank();
 let queueVersion = 0;
 let renderedQueueVersion = -1;
@@ -28,28 +29,68 @@ let pollInFlight = false;
 let reportPending = null;
 let stateAvailable = false;
 let pageHidden = false;
-let home = { tracks: 0, playable: 0, mixes: [], items: [] };
-let proposal = { title: "可以播放", items: [], warnings: [], scene: "" };
-let view = "home";
+const blankHome = () => ({ tracks: 0, playable: 0, mixes: [], items: [] });
+const homeProposal = (items) => ({ title: "可以播放", items, warnings: [], scene: "" });
+const panes = { library: "catalog", saved: "saved", queue: "queue-panel" };
+const busyWork = new Set();
+const preferenceStates = new Map();
+const feedbackWrites = new Set();
+let preferenceContext = null;
+let home = blankHome();
+let proposal = homeProposal([]);
+let libraryProposal = proposal;
+let pane = "library";
+let navigation = 0;
 let catalogLoading = false;
 let selectionRequest = 0;
 let selectionPending = null;
+let waitingProposal = null;
 let savingMix = false;
+let heartError = "";
+
+function setBusy(task, active) {
+  if (active) busyWork.add(task);
+  else busyWork.delete(task);
+  const busy = String(busyWork.size > 0);
+  if (document.body.dataset.busy !== busy) document.body.dataset.busy = busy;
+}
 
 function updateSaveButton() {
   byId("save-mix").disabled = savingMix || !!selectionPending;
+  byId("generate").setAttribute("aria-busy", Boolean(selectionPending));
+}
+
+function renderDeviceLabel() {
+  byId("device-name").textContent = deviceLabel;
+  byId("device-trigger").setAttribute("aria-label", `当前设备：${deviceLabel}，打开设备与账号设置`);
 }
 
 byId("device-label").value = defaultLabel;
+renderDeviceLabel();
 byId("device-label").addEventListener("change", (event) => {
-  event.target.value = event.target.value.trim() || defaultLabel;
+  deviceLabel = event.target.value.trim() || defaultLabel;
+  event.target.value = deviceLabel;
+  renderDeviceLabel();
   if (owns()) report();
 });
 
-function notice(id, value = "") {
+const noticeTimers = new Map();
+const animatedNotices = new Set(["library-status", "player-status", "connection-status"]);
+
+function notice(id, value = "", timeout = 0) {
   const node = byId(id);
-  if (node.textContent !== value) node.textContent = value;
+  if (node.textContent === value) return;
+  clearTimeout(noticeTimers.get(id));
+  noticeTimers.delete(id);
+  node.textContent = value;
   node.hidden = !value;
+  if (timeout) node.dataset.toast = "true";
+  else delete node.dataset.toast;
+  if (animatedNotices.has(id)) {
+    if (value) animateElement(node, [{ opacity: .4 }, { opacity: 1 }], 160);
+    else finishAnimation(node);
+  }
+  if (timeout && value) noticeTimers.set(id, setTimeout(() => notice(id), timeout));
 }
 
 async function request(path, body, { keepalive = false, signIn = false } = {}) {
@@ -86,10 +127,16 @@ async function request(path, body, { keepalive = false, signIn = false } = {}) {
   }
 }
 
-function setScreen(ready) {
+function setScreen(screen) {
+  const ready = screen === "ready";
+  if (!ready && document.body.dataset.screen === "ready") {
+    for (const node of animations.keys()) finishAnimation(node);
+  }
+  document.body.dataset.screen = screen;
   byId("account").hidden = !ready;
   byId("gate").hidden = ready;
-  byId("checking").hidden = ready;
+  byId("checking").hidden = screen !== "checking";
+  byId("login-form").hidden = screen !== "login";
   byId("selection").hidden = !ready;
   byId("playback").hidden = !ready;
 }
@@ -100,6 +147,9 @@ function showLogin(message = "") {
   if (wasSignedIn) {
     ++session;
     device = "";
+    deviceLabel = defaultLabel;
+    byId("device-label").value = deviceLabel;
+    renderDeviceLabel();
     stopLocal(true);
     state = blank();
     queueVersion++;
@@ -108,37 +158,60 @@ function showLogin(message = "") {
     pending = null;
     reportPending = null;
     stateAvailable = false;
-    home = { tracks: 0, playable: 0, mixes: [], items: [] };
-    proposal = { title: "可以播放", items: [], warnings: [], scene: "" };
-    view = "home";
+    home = blankHome();
+    proposal = libraryProposal = homeProposal([]);
+    preferenceStates.clear();
+    offerProposal(null);
+    feedbackWrites.clear();
+    preferenceContext = null;
+    busyWork.clear();
+    setBusy(null, false);
     ++selectionRequest;
     selectionPending = null;
     catalogLoading = false;
+    byId("sync").removeAttribute("aria-busy");
+    byId("sync").disabled = false;
+    heartError = "";
     byId("request").value = "";
     byId("mix-name").value = "";
     savingMix = false;
     updateSaveButton();
-    for (const id of ["library-status", "save-status", "player-status", "connection-status"]) notice(id);
-    byId("queue-panel").open = false;
-    fillSaved();
+    for (const id of ["library-status", "save-status", "player-status", "connection-status", "copy-status"]) notice(id);
+    closePanel("device-trigger", "device-panel");
+    closePanel("save-toggle", "save-form");
+    byId("login-help").open = false;
+    byId("password").value = "";
+    setPasswordVisible(false);
+    renderHome();
     renderResults();
-    renderPlayer();
+    paneScroll.clear();
+    setPane("library");
   }
-  setScreen(false);
-  byId("checking").hidden = true;
-  byId("login-form").hidden = false;
+  setScreen("login");
   notice("login-status", message);
 }
 
 async function enter(data) {
+  const cover = byId("cover");
+  const first = reducedMotion.matches ? null : {
+    rect: cover.getBoundingClientRect(), width: cover.offsetWidth,
+    transform: getComputedStyle(cover).transform,
+  };
   device = Array.from(crypto.getRandomValues(new Uint8Array(16)),
     (value) => value.toString(16).padStart(2, "0")).join("");
   signedIn = true;
-  setScreen(true);
-  byId("login-form").hidden = true;
+  setScreen("ready");
   notice("login-status");
   receiveHome(data);
-  renderPlayer();
+  if (first?.width) {
+    const last = cover.getBoundingClientRect();
+    const x = first.rect.left + first.rect.width / 2 - (last.left + last.width / 2);
+    const y = first.rect.top + first.rect.height / 2 - (last.top + last.height / 2);
+    animateElement(cover, [
+      { translate: `${x}px ${y}px`, scale: first.width / cover.offsetWidth, transform: first.transform },
+      { translate: "0px 0px", scale: 1, transform: getComputedStyle(cover).transform },
+    ], 320);
+  }
   await poll();
 }
 
@@ -153,21 +226,28 @@ async function connect() {
 byId("login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const button = byId("login");
+  if (button.disabled) return;
   button.disabled = true;
+  const work = {};
+  setBusy(work, true);
   notice("login-status");
   try {
     const password = byId("password").value;
     byId("password").value = "";
+    setPasswordVisible(false);
     await request("/api/login", { password }, { signIn: true });
     await connect();
   } catch (error) {
-    notice("login-status", error.message);
+    notice("login-status", error.status === 401 ? "口令不正确，请重试。" : error.message);
+    byId("password").focus({ preventScroll: true });
   } finally {
     button.disabled = false;
+    setBusy(work, false);
   }
 });
 
 byId("logout").addEventListener("click", async () => {
+  if (!signedIn) return;
   const login = byId("login");
   login.disabled = true;
   const saved = saveOnExit();
@@ -180,6 +260,44 @@ byId("logout").addEventListener("click", async () => {
   } finally {
     login.disabled = false;
   }
+});
+
+const passwordToggle = byId("password-toggle");
+
+function setPasswordVisible(visible) {
+  byId("password").type = visible ? "text" : "password";
+  if (passwordToggle) {
+    passwordToggle.setAttribute("aria-label", visible ? "隐藏口令" : "显示口令");
+    passwordToggle.setAttribute("aria-pressed", visible);
+    passwordToggle.querySelector("use")?.setAttribute("href", visible ? "#icon-eye-off" : "#icon-eye");
+  }
+}
+
+passwordToggle?.addEventListener("click", () => setPasswordVisible(byId("password").type === "password"));
+
+byId("copy-command").addEventListener("click", async () => {
+  const node = byId("login-command");
+  const command = node.matches("code") ? node : node.querySelector("code");
+  const value = command.textContent.trim();
+  const currentSession = session;
+  let copied = false;
+  try {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(value);
+      copied = true;
+    }
+  } catch {}
+  if (currentSession !== session || signedIn || !byId("login-help").open) return;
+  if (!copied) {
+    const range = document.createRange();
+    range.selectNodeContents(command);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    try { copied = document.execCommand("copy"); } catch {}
+    if (copied) selection.removeAllRanges();
+  }
+  notice("copy-status", copied ? "已复制命令" : "已选中命令，请手动复制");
 });
 
 function element(tag, className, value) {
@@ -200,7 +318,9 @@ function icon(name) {
   const namespace = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(namespace, "svg");
   const use = document.createElementNS(namespace, "use");
+  svg.setAttribute("class", "icon");
   svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
   use.setAttribute("href", "#icon-" + name);
   svg.append(use);
   return svg;
@@ -212,102 +332,416 @@ function secondsText(seconds) {
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }
 
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const animations = new Map();
+
+function finishAnimation(node) {
+  const current = animations.get(node);
+  if (!current) return;
+  animations.delete(node);
+  current.animation.cancel();
+  current.settle?.();
+}
+
+function animateElement(node, frames, duration, settle) {
+  finishAnimation(node);
+  if (reducedMotion.matches || !node.animate) {
+    settle?.();
+    return;
+  }
+  const animation = node.animate(frames, { duration, easing: "cubic-bezier(.2,.7,.25,1)" });
+  animations.set(node, { animation, settle });
+  animation.onfinish = () => {
+    if (animations.get(node)?.animation === animation) finishAnimation(node);
+  };
+}
+
+function animatedPose(node) {
+  if (!animations.has(node)) return null;
+  const style = getComputedStyle(node);
+  return { opacity: style.opacity, transform: style.transform };
+}
+
+reducedMotion.addEventListener("change", () => {
+  if (reducedMotion.matches) for (const node of animations.keys()) finishAnimation(node);
+});
+
+function setPanel(triggerId, panelId, open, focus) {
+  const trigger = byId(triggerId);
+  const panel = byId(panelId);
+  const start = animatedPose(panel);
+  finishAnimation(panel);
+  trigger.setAttribute("aria-expanded", open);
+  panel.inert = !open;
+  if (open) {
+    panel.hidden = false;
+    focus?.focus();
+  }
+  if (panel.hidden || reducedMotion.matches || !signedIn) {
+    panel.hidden = !open;
+    return;
+  }
+  const collapsed = { opacity: 0, transform: "scale(.98)" };
+  const expanded = { opacity: 1, transform: "scale(1)" };
+  animateElement(panel, open ? [start || collapsed, expanded] : [start || expanded, collapsed], open ? 180 : 140, () => {
+    panel.hidden = !open;
+  });
+}
+
+function closePanel(triggerId, panelId, restoreFocus = false) {
+  const trigger = byId(triggerId);
+  if (trigger.getAttribute("aria-expanded") !== "true") return;
+  if (restoreFocus) trigger.focus();
+  setPanel(triggerId, panelId, false);
+}
+
+function togglePanel(triggerId, panelId, focusId) {
+  if (byId(triggerId).getAttribute("aria-expanded") === "true") closePanel(triggerId, panelId, true);
+  else setPanel(triggerId, panelId, true, byId(focusId));
+}
+
+byId("device-trigger").addEventListener("click", () => togglePanel("device-trigger", "device-panel", "device-label"));
+byId("save-toggle").addEventListener("click", () => togglePanel("save-toggle", "save-form", "mix-name"));
+
+document.addEventListener("click", (event) => {
+  const target = event.target;
+  for (const [trigger, panel] of [["device-trigger", "device-panel"], ["save-toggle", "save-form"]]) {
+    if (!byId(trigger).contains(target) && !byId(panel).contains(target)) {
+      closePanel(trigger, panel, byId(panel).contains(document.activeElement));
+    }
+  }
+  for (const details of document.querySelectorAll("#login-help[open], #results .track-details[open]")) {
+    if (!details.contains(target)) {
+      const restore = details.contains(document.activeElement);
+      details.open = false;
+      if (restore) details.querySelector("summary").focus();
+    }
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  for (const [trigger, panel] of [["device-trigger", "device-panel"], ["save-toggle", "save-form"]]) {
+    if (byId(trigger).getAttribute("aria-expanded") === "true") {
+      closePanel(trigger, panel, true);
+      event.preventDefault();
+      return;
+    }
+  }
+  const details = document.querySelector("#login-help[open], #results .track-details[open]");
+  if (details) {
+    details.open = false;
+    details.querySelector("summary").focus();
+    event.preventDefault();
+  }
+});
+
+const ambient = document.querySelector(".ambient");
+let settleScroll;
+byId("selection").addEventListener("scroll", () => {
+  if (reducedMotion.matches) return;
+  if (!settleScroll) ambient.dataset.scrolling = "true";
+  clearTimeout(settleScroll);
+  settleScroll = setTimeout(() => {
+    settleScroll = null;
+    delete ambient.dataset.scrolling;
+  }, 140);
+}, { capture: true, passive: true });
+
+const paneOrder = Object.keys(panes);
+const paneScroll = new Map();
+let outgoingPane = null;
+
+function setPane(next) {
+  const previous = pane;
+  const changed = previous !== next;
+  const leaving = byId(previous + "-view");
+  const entering = byId(next + "-view");
+  const animate = changed && signedIn && !reducedMotion.matches && !!entering.animate;
+  const leavingPose = animate ? animatedPose(leaving) : null;
+  const enteringPose = animate ? animatedPose(entering) : null;
+  if (outgoingPane) finishAnimation(outgoingPane);
+  if (changed) {
+    finishAnimation(leaving);
+    closePanel("save-toggle", "save-form");
+    if (signedIn) paneScroll.set(previous, { inner: leaving.scrollTop, page: window.scrollY });
+  }
+  if (animate) {
+    Object.assign(leaving.style, {
+      top: `${leaving.offsetTop}px`, left: `${leaving.offsetLeft}px`,
+      width: `${leaving.offsetWidth}px`, height: `${leaving.offsetHeight}px`,
+      position: "absolute", margin: "0", pointerEvents: "none",
+    });
+    leaving.scrollTop = paneScroll.get(previous).inner;
+  }
+  pane = next;
+  byId("sections").dataset.pane = pane;
+  byId("play-all").hidden = pane !== "library";
+  for (const [name, id] of Object.entries(panes)) {
+    const active = name === pane;
+    const view = byId(name + "-view");
+    byId(id).setAttribute("aria-pressed", active);
+    view.hidden = !active && !(animate && view === leaving);
+    view.inert = !active;
+  }
+  if (changed) {
+    const scroll = paneScroll.get(next);
+    entering.scrollTop = scroll?.inner || 0;
+    if (signedIn && window.scrollY !== (scroll?.page || 0)) {
+      window.scrollTo({ top: scroll?.page || 0, behavior: "instant" });
+    }
+  }
+  if (animate) {
+    const direction = Math.sign(paneOrder.indexOf(next) - paneOrder.indexOf(previous));
+    const offset = (sign, opacity) => ({ opacity, transform: `translateX(${sign * 12}px)` });
+    const visible = offset(0, 1);
+    outgoingPane = leaving;
+    animateElement(leaving, [leavingPose || visible, offset(-direction, 0)], 170, () => {
+      leaving.hidden = true;
+      for (const property of ["position", "top", "left", "width", "height", "margin", "pointer-events"]) {
+        leaving.style.removeProperty(property);
+      }
+      outgoingPane = null;
+    });
+    animateElement(entering, [enteringPose || offset(direction, 0), visible], 210);
+  }
+}
+
+function changePane(next) {
+  ++navigation;
+  setPane(next);
+}
+
+function showProposal(next) {
+  closePanel("save-toggle", "save-form");
+  proposal = next;
+  notice("save-status");
+  renderResults();
+}
+
+function offerProposal(next) {
+  waitingProposal = next;
+  const trigger = byId("catalog");
+  trigger.textContent = next ? "看结果" : "曲库";
+  trigger.title = next ? "选歌完成，点此查看" : "曲库";
+  trigger.toggleAttribute("data-results-ready", !!next);
+}
+
+function supersedeSelection() {
+  ++selectionRequest;
+  if (selectionPending) setBusy(selectionPending, false);
+  selectionPending = null;
+  updateSaveButton();
+  notice("library-status");
+  offerProposal(null);
+}
+
+function openProposal(next) {
+  if (next === waitingProposal) supersedeSelection();
+  if (next.query.nextView !== "saved") libraryProposal = next;
+  showProposal(next);
+  if (pane !== "library") setPane("library");
+  else animateElement(byId("library-view"), [
+    { opacity: .55, transform: "translateY(5px)" }, { opacity: 1, transform: "none" },
+  ], 190);
+  byId("library-view").scrollTop = 0;
+  const head = byId("proposal-head");
+  const { top, bottom } = head.getBoundingClientRect();
+  if (top < 0 || bottom > window.innerHeight) {
+    head.scrollIntoView({ block: "start", behavior: "instant" });
+  }
+}
+
+function restoreCatalog() {
+  supersedeSelection();
+  const previous = proposal.query?.nextView === "saved" ? libraryProposal : homeProposal(home.items);
+  libraryProposal = previous;
+  showProposal(previous);
+  changePane("library");
+}
+
+for (const [name, id] of Object.entries(panes)) {
+  byId(id).addEventListener("click", () => {
+    if (name === "library" && waitingProposal) openProposal(waitingProposal);
+    else if (name === "library" && pane === "library" && proposal.query?.nextView === "saved") restoreCatalog();
+    else changePane(name);
+  });
+}
+for (const id of ["queue-home", "saved-home"]) {
+  byId(id)?.addEventListener("click", () => changePane("library"));
+}
+byId("restore-catalog").addEventListener("click", restoreCatalog);
+
+let savedNames = [];
+
 function fillSaved() {
-  const saved = byId("saved");
-  const selected = saved.value;
-  saved.replaceChildren(new Option("已存歌单", ""));
-  for (const name of home.mixes) saved.add(new Option(name, name));
-  if (home.mixes.includes(selected)) saved.value = selected;
-  saved.disabled = home.mixes.length === 0;
-  byId("open-saved").disabled = !saved.value;
+  byId("saved-empty").hidden = home.mixes.length !== 0;
+  if (home.mixes.length === savedNames.length && home.mixes.every((name, index) => name === savedNames[index])) return;
+  savedNames = [...home.mixes];
+  byId("saved-list").replaceChildren(...savedNames.map((name) => {
+    const row = element("li");
+    const entry = button("", () => selectMix({ body: { name }, title: name, nextView: "saved" }), "saved-entry");
+    entry.dataset.name = name;
+    entry.append(icon("notes"), element("span", "", name), icon("chevron"));
+    row.append(entry);
+    return row;
+  }));
+}
+
+function renderHome() {
+  fillSaved();
+  byId("catalog-count").textContent = `${home.playable} 首可播 / ${home.tracks} 首收录`;
 }
 
 function receiveHome(data) {
   home = data;
-  fillSaved();
-  byId("catalog-count").textContent = `${home.playable} 首可播 / ${home.tracks} 首收录`;
-  if (view === "home") {
-    proposal = { title: "可以播放", items: home.items, warnings: [], scene: "" };
-    renderResults();
-  }
+  renderHome();
+  if (!libraryProposal.query) libraryProposal = homeProposal(home.items);
+  if (!proposal.query) proposal = libraryProposal;
+  renderResults();
 }
 
+let resultRows = [];
+let resultControls = null;
+
 function renderResults() {
+  const preview = !!proposal.query;
+  const back = byId("restore-catalog");
+  back.textContent = proposal.query?.nextView === "saved" && libraryProposal.query ? "返回上次选歌" : "返回曲库";
+  byId("proposal-head").hidden = !preview;
   byId("result-title").textContent = proposal.title;
   const mode = proposal.spec?.playable_only ? "仅从可播曲目选出" : "选出";
-  notice("result-count", view === "home" ? ""
-    : `${mode} ${proposal.items.length} 首 · 可播 ${proposal.playable_count} 首`);
+  notice("result-count", preview ? `${mode} ${proposal.items.length} 首 · 可播 ${proposal.playable_count} 首` : "");
   const rerank = byId("rerank");
   rerank.hidden = !(proposal.can_rerank || proposal.query?.originalSpec);
-  rerank.textContent = proposal.query?.originalSpec ? "查看原选歌结果" : "只从可播曲目重新选";
-  byId("save-form").hidden = !proposal.spec;
-  byId("warnings").replaceChildren(...proposal.warnings.map((warning) => element("li", "", warning)));
-  byId("warnings").hidden = proposal.warnings.length === 0;
+  const original = proposal.query?.originalSpec;
+  rerank.textContent = original ? "原结果" : "只选可播";
+  rerank.setAttribute("aria-label", original ? "查看原选歌结果" : "只从可播曲目重新选");
+  byId("reroll").hidden = !proposal.spec;
+  byId("save-toggle").hidden = !proposal.spec;
+  const warnings = proposal.warnings
+    .filter((warning) => !/^\d+ 首当前没有可用音源$/.test(warning))
+    .map((warning) => warning === "本次候选没有该场景的适配证据，排序参考已有个人偏好"
+      ? "这批歌缺少场景线索，先按平时的偏好排序。" : warning);
+  if (!preview && home.playable > proposal.items.length) {
+    warnings.push(`已显示前 ${proposal.items.length} 首可播曲目，可用上方选歌筛选更多。`);
+  }
+  byId("warnings").replaceChildren(...warnings.map((warning) => element("li", "", warning)));
+  byId("warnings").hidden = warnings.length === 0;
   notice("empty", proposal.items.length ? ""
-    : view !== "home" ? "这次没有找到合适的曲目。可以换一句话试试。"
+    : preview ? "这次没有找到合适的曲目。可以换一句话试试。"
       : home.tracks ? "曲库已有记录。同步 Navidrome 音源后，这里会显示可播曲目。"
         : "还没有可播曲目。可以先同步曲库，或用一句话选歌。");
-  byId("results").replaceChildren(...proposal.items.map(resultRow));
-  renderResultControls();
+
+  const previous = new Map(resultRows.map((entry) => [entry.signature, entry]));
+  const rows = byId("results");
+  resultRows = proposal.items.map((item, index) => {
+    const signature = JSON.stringify([item.key, item.title, item.artists, item.album, item.duration,
+      item.playable, item.nav_id, item.qq_mid, item.reasons, proposal.scene]);
+    const entry = previous.get(signature) || resultRow(item, proposal.scene, signature);
+    previous.delete(signature);
+    entry.index = index;
+    if (rows.children[index] !== entry.row) rows.insertBefore(entry.row, rows.children[index] || null);
+    return entry;
+  });
+  for (const { row } of previous.values()) row.remove();
+  resultControls = null;
+  renderFeedback();
+  renderPlayer();
+}
+
+function recordingId(item) {
+  return item?.nav_id ? "recording:" + item.nav_id : item?.key;
 }
 
 function renderResultControls() {
-  const playingKey = state.items[state.index]?.key;
-  const playable = proposal.items.some((item) => item.playable);
+  const current = recordingId(track());
+  const playing = isPlaying();
   const blocked = !!pending || !stateAvailable;
-  const start = byId("start");
-  start.hidden = !!state.items.length || (!playable && !home.playable);
-  start.disabled = blocked;
-  byId("start-label").textContent = playable ? "播放可播曲目" : "查看可播曲目";
-  byId("play-all").disabled = blocked || !playable;
-  for (const row of byId("results").children) {
-    if (row.dataset.key === playingKey) row.setAttribute("aria-current", "true");
+  const controls = JSON.stringify([current, playing, blocked]);
+  if (resultControls === controls) return;
+  resultControls = controls;
+  byId("play-all").disabled = blocked || !proposal.items.some((item) => item.playable);
+  for (const { row, item, play } of resultRows) {
+    const active = recordingId(item) === current;
+    if (active) row.setAttribute("aria-current", "true");
     else row.removeAttribute("aria-current");
-    const action = row.querySelector("button[data-play-key]");
-    if (action) action.disabled = blocked;
-  }
-}
-
-function resultRow(item, index) {
-  const row = element("li", "result");
-  row.dataset.key = item.key;
-  const line = element("div", "track-row");
-  const copy = element("div");
-  copy.append(element("p", "track-title", item.title));
-  const metadata = [...item.artists, item.album].filter(Boolean).join(" / ");
-  if (metadata) copy.append(element("p", "track-meta", metadata));
-  const action = element("div", "track-action");
-  if (item.playable) {
-    action.append(element("span", "track-time", secondsText(item.duration || NaN)));
-    const play = button("", () => playProposal(index), "icon-button");
-    play.dataset.playKey = item.key;
-    play.setAttribute("aria-label", "播放 " + item.title);
-    play.append(icon("play"));
-    action.append(play);
-  } else {
-    copy.append(element("p", "track-meta", "暂无音源"));
-    if (typeof item.qq_mid === "string" && /^[A-Za-z0-9]+$/.test(item.qq_mid)) {
-      const link = element("a", "", "QQ 音乐 ↗");
-      link.href = "https://i2.y.qq.com/a/song/" + encodeURIComponent(item.qq_mid);
-      link.target = "_blank";
-      link.rel = "noreferrer noopener";
-      link.setAttribute("aria-label", `在 QQ 音乐中打开 ${item.title}（新标签页）`);
-      action.append(link);
+    row.dataset.playing = active && playing;
+    if (play) {
+      play.disabled = blocked;
+      play.setAttribute("aria-label", `${active && playing ? "暂停" : "播放"} ${item.title}`);
     }
   }
-  line.append(copy, action);
-  row.append(line, feedbackDetails(item, proposal.scene));
-  return row;
 }
 
-function feedbackDetails(item, scene) {
+function artwork(key) {
+  let hue = 0;
+  for (const char of key) hue = (hue * 17 + char.codePointAt(0)) >>> 0;
+  return hue % 8;
+}
+
+function songContent(song, item) {
+  const art = element("span", "art");
+  art.dataset.art = artwork(recordingId(item));
+  art.setAttribute("aria-hidden", "true");
+  const copy = element("span", "track-copy");
+  const title = element("span", "track-title", item.title);
+  title.title = item.title;
+  const metadata = item.artists.join("、");
+  const artists = element("span", "track-meta", metadata);
+  artists.title = [metadata, item.album].filter(Boolean).join(" / ");
+  copy.append(title, artists);
+  song.append(art, copy);
+}
+
+function resultRow(item, scene, signature) {
+  const row = element("li", "result");
+  row.dataset.key = item.key;
+  const entry = { row, item, signature, controls: [] };
+  const line = element("div", "track-row");
+  let song;
+  if (item.playable) {
+    song = entry.play = button("", () => {
+      if (!pending && recordingId(track()) === recordingId(item)) togglePlayback();
+      else playProposal(entry.index);
+    }, "song");
+    song.dataset.playKey = item.key;
+    song.setAttribute("aria-label", "播放 " + item.title);
+  } else {
+    song = element("div", "song");
+  }
+  songContent(song, item);
+  const time = element("span", "track-time", item.playable ? secondsText(item.duration || NaN) : "暂无音源");
+  if (!item.playable && typeof item.qq_mid === "string" && /^[A-Za-z0-9]+$/.test(item.qq_mid)) {
+    const link = element("a", "qq-link", "QQ 音乐 ↗");
+    link.href = "https://i2.y.qq.com/a/song/" + encodeURIComponent(item.qq_mid);
+    link.target = "_blank";
+    link.rel = "noreferrer noopener";
+    link.setAttribute("aria-label", `在 QQ 音乐中打开 ${item.title}（新标签页）`);
+    time.append(" ", link);
+  }
+  line.append(song, time, feedbackDetails(entry, scene));
+  row.append(line);
+  return entry;
+}
+
+const snoozeDays = 14;
+
+function feedbackDetails(entry, scene) {
+  const { item } = entry;
   const details = element("details", "track-details");
+  const summary = element("summary");
   const reasons = item.reasons || [];
-  details.append(element("summary", "", reasons.length ? "选歌理由与反馈" : "曲目反馈"));
+  summary.setAttribute("aria-label", reasons.length ? "选歌理由与反馈" : "曲目反馈");
+  summary.append(icon("more"));
+  const info = element("div", "track-info");
+  info.append(element("p", "track-full-title", item.title));
+  const metadata = [...item.artists, item.album].filter(Boolean).join(" / ");
+  if (metadata) info.append(element("p", "", metadata));
   if (reasons.length) {
     const list = element("ul");
     list.append(...reasons.map((reason) => element("li", "", reason)));
-    details.append(list);
+    info.append(list);
   }
   const actions = element("div", "feedback-actions");
   const status = element("p", "feedback-status");
@@ -316,94 +750,227 @@ function feedbackDetails(item, scene) {
   const choices = [
     ["like", "全局喜欢", ""],
     ["dislike", "全局不喜欢", ""],
-    ["reset", "清除全局偏好", "", scene ? "reset-global" : "reset"],
   ];
-  if (scene) choices.push(
-    ["fit", "适合这个场景", scene],
-    ["avoid", "不适合这个场景", scene],
-    ["reset", "清除当前场景偏好", scene],
+  if (scene) choices.push(["fit", "适合这个场景", scene], ["avoid", "不适合这个场景", scene]);
+  choices.push(
+    ["snooze", `${scene ? "当前场景" : "全局"}暂时少听（${snoozeDays} 天）`, scene],
+    ["reset", "清除全局偏好", "", scene ? "reset-global" : "reset"],
   );
-  const snoozeDays = 14;
-  choices.push(["snooze", `${scene ? "当前场景" : "全局"}暂时少听（${snoozeDays} 天）`, scene]);
+  if (scene) choices.push(["reset", "清除当前场景偏好", scene]);
   for (const [action, label, scope, selector = action] of choices) {
-    const control = button(label, async () => {
-      for (const choice of actions.children) choice.disabled = true;
-      try {
-        await request("/api/feedback", {
-          key: item.key, action, scene: scope, ...(action === "snooze" ? { days: snoozeDays } : {}),
-        });
-        status.textContent = action === "reset" ? "已清除偏好" : "已记录";
-      } catch (error) {
-        status.textContent = error.message;
-      } finally {
-        status.hidden = false;
-        for (const choice of actions.children) choice.disabled = false;
-      }
-    });
+    const control = button(label, () => writeFeedback(item, action, scope, status));
     control.dataset.action = selector;
+    entry.controls.push({ control, action, scope });
     actions.append(control);
   }
-  details.append(actions, status);
+  info.append(actions, status);
+  details.append(summary, info);
   return details;
 }
 
-async function selectMix({ body, title, nextView, originalSpec }, successMessage = "") {
+function preferenceEntry(key) {
+  if (!preferenceStates.has(key)) preferenceStates.set(key, { scopes: new Map(), version: 0 });
+  return preferenceStates.get(key);
+}
+
+function applyPreferences(item, scene, states) {
+  const { key } = item;
+  const entry = preferenceEntry(recordingId(item));
+  const values = states && Object.hasOwn(states, key) ? states[key] : null;
+  const scopes = [["", values?.global]];
+  if (scene) scopes.push([scene, values?.scene]);
+  for (const [scope, actions] of scopes) {
+    if (Array.isArray(actions)) entry.scopes.set(scope, actions);
+    else entry.scopes.delete(scope);
+  }
+}
+
+function renderFeedback(changedId) {
+  for (const entry of resultRows) {
+    const id = recordingId(entry.item);
+    if (changedId && id !== changedId) continue;
+    const scopes = preferenceStates.get(id)?.scopes;
+    for (const { control, action, scope } of entry.controls) {
+      const actions = scopes?.get(scope);
+      control.disabled = !actions || feedbackWrites.has(id);
+      if (action !== "reset") control.setAttribute("aria-pressed", actions?.includes(action) || false);
+    }
+  }
+  renderHeart();
+}
+
+function renderHeart() {
+  const item = displayTrack();
+  const heart = byId("heart");
+  const id = recordingId(item);
+  const actions = preferenceStates.get(id)?.scopes.get("");
+  heart.setAttribute("aria-pressed", actions?.includes("like") || false);
+  heart.disabled = !signedIn || !actions || feedbackWrites.has(id);
+}
+
+function loadPreferences() {
+  if (!signedIn) return;
+  const { scene, items } = proposal;
+  const player = displayTrack();
+  const extra = player && !items.some(item => recordingId(item) === recordingId(player)) ? player : null;
+  const extraId = recordingId(extra);
+  if (preferenceContext?.proposal === proposal && preferenceContext.extraId === extraId) return;
+  const context = { proposal, extraId };
+  preferenceContext = context;
+  const currentSession = session;
+  for (const batch of extra ? [items, [extra]] : [items]) {
+    if (!batch.length) continue;
+    const versions = batch.map(item => preferenceEntry(recordingId(item)).version);
+    request("/api/preferences", { keys: batch.map(item => item.key), scene }).then(({ states }) => {
+      if (currentSession !== session || preferenceContext !== context) return;
+      for (const [index, item] of batch.entries()) {
+        const id = recordingId(item);
+        if (!feedbackWrites.has(id) && preferenceEntry(id).version === versions[index]) {
+          applyPreferences(item, scene, states);
+        }
+      }
+      renderFeedback();
+    }).catch((error) => {
+      if (currentSession === session && preferenceContext === context && error.retryable) preferenceContext = null;
+    });
+  }
+}
+
+async function writeFeedback(item, action, scene, status) {
+  const { key } = item;
+  const id = recordingId(item);
+  const entry = preferenceStates.get(id);
+  const actions = entry?.scopes.get(scene);
+  if (!signedIn || !actions || feedbackWrites.has(id)) return;
+  const currentSession = session;
+  const selected = proposal;
+  const enabled = action !== "reset" ? !actions.includes(action) : undefined;
+  if (!status && heartError && byId("player-status").textContent === heartError) notice("player-status");
+  feedbackWrites.add(id);
+  entry.version++;
+  renderFeedback(id);
+  let message;
+  let failed = false;
+  try {
+    const result = await request("/api/feedback", {
+      key, action, scene,
+      ...(action === "reset" ? {} : { enabled }),
+      ...(action === "snooze" ? { days: snoozeDays } : {}),
+    });
+    if (currentSession !== session) return;
+    if (result.ok !== true) throw new Error("未能保存偏好，请重试。");
+    const { states } = await request("/api/preferences", { keys: [key], scene });
+    if (currentSession !== session) return;
+    applyPreferences(item, scene, states);
+    const active = entry.scopes.get(scene);
+    if (!active || (action === "reset" ? active.length !== 0 : active.includes(action) !== enabled)) {
+      throw new Error("未能确认偏好，请重试。");
+    }
+    message = action === "reset" ? "已清除偏好" : enabled ? "已记录" : "已取消";
+  } catch (error) {
+    if (currentSession !== session) return;
+    entry.scopes.delete(scene);
+    preferenceContext = null;
+    message = error.message;
+    failed = true;
+  } finally {
+    if (currentSession === session) {
+      entry.version++;
+      feedbackWrites.delete(id);
+      renderFeedback(id);
+      if (proposal.scene !== scene && !entry.scopes.has(proposal.scene)) preferenceContext = null;
+      loadPreferences();
+    }
+  }
+  if (status?.isConnected && (proposal === selected || proposal.scene === selected.scene)) {
+    status.textContent = message;
+    status.hidden = false;
+  } else if (!status && failed && recordingId(displayTrack()) === id) {
+    heartError = message;
+    notice("player-status", message);
+  }
+}
+
+byId("heart").addEventListener("click", () => {
+  const item = displayTrack();
+  if (item) writeFeedback(item, "like", "");
+});
+
+async function selectMix({ body, title, nextView, originalSpec }, successMessage = "", reveal = true) {
   const number = ++selectionRequest;
-  selectionPending = { body, title, nextView, originalSpec };
+  const currentSession = session;
+  const view = byId(pane + "-view");
+  const initialTop = view.scrollTop;
+  const initialPage = window.scrollY;
+  const initialFocus = document.activeElement;
+  const phrase = byId("request").value;
+  const activeNavigation = navigation;
+  const work = { body, title, nextView, originalSpec };
+  setBusy(work, true);
+  if (selectionPending) setBusy(selectionPending, false);
+  selectionPending = work;
+  if (reveal) {
+    offerProposal(null);
+    closePanel("save-toggle", "save-form");
+  }
   updateSaveButton();
   try {
     notice("library-status");
     const data = await request("/api/mix", body);
-    if (number !== selectionRequest || !signedIn) return;
-    view = nextView;
-    proposal = { title, ...data, query: {
+    if (currentSession !== session || number !== selectionRequest) return;
+    const next = { title, ...data, query: {
       body: data.spec ? { spec: data.spec } : body,
       title, nextView, originalSpec,
     } };
-    notice("save-status");
-    renderResults();
-    notice("library-status", successMessage);
+    if (!reveal) {
+      if (nextView !== "saved") libraryProposal = next;
+      proposal = next;
+      renderResults();
+    } else if (navigation !== activeNavigation || Math.abs(view.scrollTop - initialTop) > 3
+        || Math.abs(window.scrollY - initialPage) > 3 || byId("request").value !== phrase
+        || (document.activeElement !== initialFocus && document.activeElement !== document.body)) {
+      offerProposal(next);
+      notice("library-status", "选歌完成，点「看结果」打开。", 2400);
+      return;
+    } else {
+      openProposal(next);
+    }
+    notice("library-status", successMessage, 2400);
   } catch (error) {
-    if (number === selectionRequest && signedIn) notice("library-status", error.message);
+    if (currentSession === session && number === selectionRequest) notice("library-status", error.message);
   } finally {
-    if (number === selectionRequest) {
+    setBusy(work, false);
+    if (currentSession === session && number === selectionRequest) {
       selectionPending = null;
       updateSaveButton();
     }
   }
 }
 
+function reroll() {
+  const seed = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    (value) => value.toString(16).padStart(2, "0")).join("");
+  selectMix({
+    body: { spec: { ...proposal.spec, mode: "random", seed } },
+    title: "为你选的歌", nextView: "request", originalSpec: proposal.query.originalSpec,
+  });
+}
+
 byId("mix-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const phrase = byId("request").value.trim();
   if (!phrase) return;
-  if (phrase === "换一批" && proposal.spec) {
-    const seed = Array.from(crypto.getRandomValues(new Uint8Array(16)),
-      (value) => value.toString(16).padStart(2, "0")).join("");
-    selectMix({
-      body: { spec: { ...proposal.spec, mode: "random", seed } },
-      title: "为你选的歌", nextView: "request", originalSpec: proposal.query.originalSpec,
-    });
-    return;
-  }
-  selectMix({ body: { text: phrase }, title: "为你选的歌", nextView: "request" });
+  if (phrase === "换一批" && proposal.spec) reroll();
+  else selectMix({ body: { text: phrase }, title: "为你选的歌", nextView: "request" });
 });
-byId("saved").addEventListener("change", () => {
-  byId("open-saved").disabled = !byId("saved").value;
-});
-byId("saved-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  const name = byId("saved").value;
-  if (name) selectMix({ body: { name }, title: name, nextView: "saved" });
-});
-byId("catalog").addEventListener("click", () => {
-  selectMix({ body: { playable_only: true, limit: 100 }, title: "可以播放", nextView: "catalog" });
-});
+byId("reroll").addEventListener("click", reroll);
 byId("rerank").addEventListener("click", () => {
   const { title, nextView, originalSpec } = proposal.query;
   const body = originalSpec ? { spec: originalSpec } : { spec: proposal.spec, playable_only: true };
   selectMix({ body, title, nextView, originalSpec: originalSpec ? undefined : proposal.spec });
 });
+
+let savedVersion = 0;
 byId("save-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const input = byId("mix-name");
@@ -411,47 +978,62 @@ byId("save-form").addEventListener("submit", async (event) => {
   const selected = proposal;
   if (!name || !selected.spec || savingMix || selectionPending) return;
   const currentSession = session;
+  const work = {};
   savingMix = true;
+  setBusy(work, true);
   updateSaveButton();
   notice("save-status");
   try {
     const saved = await request("/api/mixes/save", { name, spec: selected.spec });
     if (currentSession !== session) return;
+    savedVersion++;
     home.mixes = saved.mixes;
     fillSaved();
-    if (proposal === selected) {
-      byId("saved").value = saved.name;
-      byId("open-saved").disabled = false;
-      input.value = "";
+    if (proposal === selected && !selectionPending) {
+      if (input.value.trim() === name) {
+        input.value = "";
+        closePanel("save-toggle", "save-form", pane === "library" && byId("save-form").contains(document.activeElement));
+      }
       notice("save-status", `已保存选歌规则「${saved.name}」`);
     }
   } catch (error) {
-    if (currentSession === session && proposal === selected) notice("save-status", error.message);
+    if (currentSession === session && proposal === selected && !selectionPending) notice("save-status", error.message);
   } finally {
+    setBusy(work, false);
     if (currentSession === session) {
       savingMix = false;
       updateSaveButton();
     }
   }
 });
+
 byId("sync").addEventListener("click", async () => {
-  if (catalogLoading) return;
+  if (!signedIn || catalogLoading) return;
   catalogLoading = true;
   byId("sync").disabled = true;
+  byId("sync").setAttribute("aria-busy", "true");
   const currentSession = session;
-  notice("library-status", "正在同步曲库…");
+  const revision = selectionRequest;
+  const namesVersion = savedVersion;
+  const work = {};
+  setBusy(work, true);
+  notice("library-status");
   try {
     const data = await request("/api/sync", {});
     if (currentSession !== session) return;
-    receiveHome(data);
-    const current = selectionPending || proposal.query;
-    if (current) await selectMix(current, "曲库已同步，选歌结果已更新。");
-    else notice("library-status", "曲库已同步。");
+    receiveHome(namesVersion === savedVersion ? data : { ...data, mixes: home.mixes });
+    if (revision !== selectionRequest || selectionPending) return;
+    if (proposal.query) await selectMix(proposal.query, "曲库已同步，选歌结果已更新。", false);
+    else notice("library-status", "曲库已同步。", 2400);
   } catch (error) {
-    if (currentSession === session) notice("library-status", error.message);
+    if (currentSession === session && revision === selectionRequest) notice("library-status", error.message);
   } finally {
-    if (currentSession === session) catalogLoading = false;
-    byId("sync").disabled = false;
+    setBusy(work, false);
+    if (currentSession === session) {
+      catalogLoading = false;
+      byId("sync").disabled = false;
+      byId("sync").removeAttribute("aria-busy");
+    }
   }
 });
 
@@ -476,7 +1058,7 @@ function isPlaying() {
 }
 
 function renderTimeline() {
-  const item = track();
+  const item = displayTrack();
   const duration = owns() && media?.key === item?.key && Number.isFinite(audio.duration)
     ? audio.duration : item?.duration || 0;
   const position = (owns() ? readPosition() : state.position_ms) / 1000;
@@ -486,67 +1068,142 @@ function renderTimeline() {
     seek.value = Math.round(position * 1000);
     seek.setAttribute("aria-valuetext", secondsText(position));
     byId("elapsed").textContent = secondsText(position);
+    setProgress(seek);
   }
   byId("duration").textContent = secondsText(duration || NaN);
   seek.disabled = !owns() || !!pending || !duration;
 }
 
+function setProgress(seek) {
+  const progress = Number(seek.max) ? Number(seek.value) / Number(seek.max) * 100 : 0;
+  seek.style.setProperty("--progress", progress + "%");
+}
+
+let queueControls = null;
+
 function renderQueue() {
   if (renderedQueueVersion !== queueVersion) {
     byId("queue-list").replaceChildren(...state.items.map((item, index) => {
       const row = element("li");
-      const title = item.artists.length ? `${item.title} / ${item.artists.join("、")}` : item.title;
-      row.append(button(title, () => move(index)));
+      const song = button("", () => {
+        if (index === state.index) togglePlayback();
+        else move(index);
+      }, "song");
+      song.setAttribute("aria-label", "播放 " + item.title);
+      songContent(song, item);
+      row.append(song);
       return row;
     }));
     renderedQueueVersion = queueVersion;
+    byId("queue-size").textContent = `${state.items.length} 首`;
+    byId("queue-empty").hidden = state.items.length !== 0;
+    byId("queue-list").hidden = state.items.length === 0;
+    queueControls = null;
   }
-  byId("queue-panel").hidden = state.items.length === 0;
-  byId("queue-size").textContent = `${state.items.length} 首`;
+  const blocked = !owns() || !!pending;
+  const playing = isPlaying();
+  const controls = JSON.stringify([state.index, playing, blocked]);
+  if (queueControls === controls) return;
+  queueControls = controls;
   for (const [index, row] of Array.from(byId("queue-list").children).entries()) {
-    if (index === state.index) row.setAttribute("aria-current", "true");
+    const active = index === state.index;
+    if (active) row.setAttribute("aria-current", "true");
     else row.removeAttribute("aria-current");
-    row.firstElementChild.disabled = !owns() || !!pending;
+    row.dataset.playing = active && playing;
+    const song = row.firstElementChild;
+    song.disabled = blocked;
+    const title = state.items[index].title;
+    song.setAttribute("aria-label", `${active && playing ? "暂停" : "播放"} ${title}`);
   }
 }
 
+function previewTrack() {
+  return proposal.items.find((item) => item.playable) || home.items.find((item) => item.playable);
+}
+
+function displayTrack() {
+  return track() || previewTrack();
+}
+
+let displayKey;
+
 function renderPlayer() {
   const item = track();
+  const display = displayTrack();
   const playing = isPlaying();
   const local = owns();
   const busy = !!pending;
-  byId("player").dataset.ready = signedIn;
-  byId("player").dataset.queued = !!item;
-  byId("now-title").textContent = item?.title || "开始听歌";
+  const remote = !!item && !local;
+  const player = byId("player");
+  const busyChanged = player.dataset.pending !== undefined && player.dataset.pending !== String(busy);
+  player.dataset.ready = signedIn;
+  player.dataset.queued = !!item;
+  player.dataset.local = local;
+  player.dataset.playing = playing;
+  player.dataset.pending = busy;
+
+  const title = byId("now-title");
+  const artists = byId("now-artists");
+  const name = display?.title || "开始听歌";
+  const artistNames = display?.artists.join("、") || "";
+  if (title.textContent !== name) title.textContent = name;
+  title.title = name;
+  artists.title = artistNames;
+  notice("now-artists", artistNames);
+  const key = recordingId(display);
+  if (key !== displayKey) {
+    const art = byId("disc-art");
+    art.dataset.art = artwork(key || "");
+    if (signedIn && key && displayKey) {
+      animateElement(art, [{ opacity: .45 }, { opacity: 1 }], 220);
+      animateElement(title.parentElement, [
+        { opacity: .35, transform: "translateY(4px)" }, { opacity: 1, transform: "none" },
+      ], 190);
+    }
+    displayKey = key;
+  }
   const status = busy ? "正在切换…" : (local ? playing : state.playing) ? "正在播放" : "已暂停";
-  notice("now-status", item ? status : "");
-  byId("timeline").hidden = !item;
-  byId("transport").hidden = !item || !local;
-  byId("relay").hidden = !item;
-  const artists = item?.artists.join("、") || "";
-  notice("now-artists", artists);
-  const key = item?.key || "";
-  let tone = 0;
-  for (const char of key) tone = (tone * 17 + char.codePointAt(0)) >>> 0;
-  byId("cover").dataset.tone = tone % 4;
+  notice("now-status", item ? status : display ? "可播放" : "");
+  byId("timeline").hidden = !display;
+  byId("transport").hidden = remote || !display;
+  byId("heart").hidden = !display;
+  byId("relay").hidden = !remote;
   const play = byId("play");
   const label = playing ? "暂停" : "播放";
-  play.title = label;
-  play.setAttribute("aria-label", label);
-  play.querySelector("use").setAttribute("href", playing ? "#icon-pause" : "#icon-play");
-  for (const id of ["play", "prev", "next", "repeat", "shuffle"]) {
+  if (play.getAttribute("aria-label") !== label) {
+    play.title = label;
+    play.setAttribute("aria-label", label);
+  }
+  const playIcon = playing ? "#icon-pause" : "#icon-play";
+  const playUse = play.querySelector("use");
+  const iconChanged = playUse.getAttribute("href") !== playIcon;
+  if (iconChanged) playUse.setAttribute("href", playIcon);
+  if (signedIn && !remote && (iconChanged || busyChanged)) {
+    animateElement(playUse.ownerSVGElement, [
+      { opacity: .4, transform: "scale(.86)" }, { opacity: 1, transform: "none" },
+    ], 160);
+  }
+  play.disabled = busy || !stateAvailable || !display || (!!item && !local);
+  for (const id of ["prev", "next", "repeat", "shuffle"]) {
     byId(id).disabled = busy || !local || !item;
   }
   byId("next").disabled ||= state.index === state.items.length - 1 && state.repeat !== "all";
-  byId("repeat").textContent = repeats[state.repeat];
-  byId("repeat").dataset.active = state.repeat !== "off";
+  const repeat = byId("repeat");
+  repeat.title = repeats[state.repeat];
+  repeat.setAttribute("aria-label", repeats[state.repeat]);
+  repeat.dataset.mode = state.repeat;
+  repeat.querySelector("use").setAttribute("href", state.repeat === "one" ? "#icon-repeat-one" : "#icon-repeat");
   byId("shuffle").setAttribute("aria-pressed", state.shuffle);
-  byId("claim").hidden = !item || local;
+  byId("claim").hidden = !remote;
   byId("claim").disabled = busy || !stateAvailable;
-  byId("owner").textContent = local ? "当前设备" : state.label || "可以接着听";
+  const owner = byId("owner");
+  const ownerText = remote ? `${state.playing ? "正在播放" : "上次暂停"} · ${state.label || "另一台设备"}` : "";
+  if (owner.textContent !== ownerText) owner.textContent = ownerText;
   renderTimeline();
   renderQueue();
   renderResultControls();
+  renderHeart();
+  loadPreferences();
   renderMediaSession(item, local, playing);
 }
 
@@ -585,8 +1242,10 @@ function useSnapshot(snapshot, source) {
   stateAvailable = true;
   const changedOwner = snapshot.epoch !== state.epoch || snapshot.owner !== state.owner;
   if (source === "poll" && !changedOwner && owns()) return true;
-  if (changedOwner || snapshot.items.length !== state.items.length
-    || snapshot.items.some((item, index) => item.key !== state.items[index]?.key)) {
+  if (snapshot.items.length !== state.items.length || snapshot.items.some((item, index) => {
+    const previous = state.items[index];
+    return item.key !== previous.key || item.title !== previous.title || item.artists.join("、") !== previous.artists.join("、");
+  })) {
     queueVersion++;
   }
   if (changedOwner) {
@@ -596,7 +1255,7 @@ function useSnapshot(snapshot, source) {
       const lost = owns();
       if (lost) {
         stopLocal(true);
-        notice("player-status", "播放已切换到另一台设备。");
+        notice("player-status", "播放已切换到另一台设备。", 3000);
       }
     }
   }
@@ -616,6 +1275,7 @@ async function poll() {
       useSnapshot(snapshot, "poll");
       notice("connection-status");
       flushReport();
+      loadPreferences();
     }
   } catch (error) {
     if (currentSession === session && signedIn) notice("connection-status", error.message);
@@ -634,7 +1294,7 @@ function serialize(operation) {
 async function transport(action, epoch, fields, options) {
   const currentSession = session;
   const snapshot = await request("/api/transport", {
-    action, device, label: byId("device-label").value.trim() || defaultLabel, epoch, ...fields,
+    action, device, label: deviceLabel, epoch, ...fields,
   }, options);
   if (snapshot.reporting_warning && currentSession === session && state.epoch === epoch) {
     notice("player-status", snapshot.reporting_warning);
@@ -647,7 +1307,7 @@ function handleTransportError(error) {
   if (error.status === 409) {
     if (error.state) useSnapshot(error.state, "conflict");
     else poll();
-    if (!owns()) notice("player-status", "播放已切换到另一台设备。");
+    if (!owns()) notice("player-status", "播放已切换到另一台设备。", 3000);
     return;
   }
   notice("player-status", error.message);
@@ -794,6 +1454,7 @@ async function remotePlay(action, fields) {
   const epoch = state.epoch;
   const task = { remote: true };
   pending = task;
+  setBusy(task, true);
   if (owns()) state = { ...state, position_ms: readPosition(), playing: false };
   stopLocal(true);
   // WebKit grants playback permission to this element during the click.
@@ -812,9 +1473,10 @@ async function remotePlay(action, fields) {
     if (currentSession !== session) return;
     if (!snapshot || !useSnapshot(snapshot, "grant") || !owns()) {
       stopLocal();
-      if (!pageHidden && !owns()) notice("player-status", "播放已切换到另一台设备。");
+      if (!pageHidden && !owns()) notice("player-status", "播放已切换到另一台设备。", 3000);
       return;
     }
+    if (action === "claim") preferenceContext = null;
     if (pageHidden) {
       stopLocal();
       saveOnExit();
@@ -828,6 +1490,7 @@ async function remotePlay(action, fields) {
       handleTransportError(error);
     }
   } finally {
+    setBusy(task, false);
     if (pending === task) {
       pending = null;
       renderPlayer();
@@ -846,11 +1509,11 @@ function shuffled(items) {
   return order;
 }
 
-function playProposal(proposedIndex) {
-  const playable = proposal.items.filter((item) => item.playable);
+function playProposal(proposedIndex, items = proposal.items) {
+  const playable = items.filter((item) => item.playable);
   if (!playable.length) return;
   const index = proposedIndex === undefined ? 0
-    : proposal.items.slice(0, proposedIndex).filter((item) => item.playable).length;
+    : items.slice(0, proposedIndex).filter((item) => item.playable).length;
   const item = playable[index];
   let order = playable;
   let start = index;
@@ -900,16 +1563,24 @@ function seekTo(ms) {
   report();
 }
 
+function togglePlayback() {
+  if (pending || !stateAvailable) return;
+  if (!track()) {
+    const index = proposal.items.findIndex((item) => item.playable);
+    if (index >= 0) playProposal(index);
+    else playProposal(0, home.items);
+  } else if (!owns()) {
+    remotePlay("claim", {});
+  } else if (isPlaying()) {
+    pause();
+  } else {
+    localPlay(state.index, audio.ended ? 0 : readPosition());
+  }
+}
+
 byId("play-all").addEventListener("click", () => playProposal());
-byId("start").addEventListener("click", () => {
-  if (proposal.items.some((item) => item.playable)) playProposal();
-  else byId("catalog").click();
-});
 byId("claim").addEventListener("click", () => remotePlay("claim", {}));
-byId("play").addEventListener("click", () => {
-  if (isPlaying()) pause();
-  else localPlay(state.index, audio.ended ? 0 : readPosition());
-});
+byId("play").addEventListener("click", togglePlayback);
 byId("prev").addEventListener("click", previous);
 byId("next").addEventListener("click", () => move(state.index + 1));
 byId("repeat").addEventListener("click", () => {
@@ -933,6 +1604,7 @@ byId("shuffle").addEventListener("click", async () => {
   const alreadyEnded = audio.ended;
   const task = {};
   pending = task;
+  setBusy(task, true);
   notice("player-status");
   renderPlayer();
   try {
@@ -944,6 +1616,7 @@ byId("shuffle").addEventListener("click", async () => {
   } catch (error) {
     if (pending === task) handleTransportError(error);
   } finally {
+    setBusy(task, false);
     if (pending === task) {
       pending = null;
       renderPlayer();
@@ -958,6 +1631,7 @@ byId("seek").addEventListener("input", (event) => {
   const time = secondsText(Number(event.target.value) / 1000);
   event.target.setAttribute("aria-valuetext", time);
   byId("elapsed").textContent = time;
+  setProgress(event.target);
 });
 byId("seek").addEventListener("change", (event) => seekTo(Number(event.target.value)));
 byId("seek").addEventListener("blur", () => {
@@ -1064,6 +1738,7 @@ if ("mediaSession" in navigator) {
   }
 }
 
+setPane("library");
 window.setInterval(poll, 1800);
 window.setInterval(() => { if (isPlaying()) report(); }, 3000);
 connect();

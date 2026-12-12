@@ -132,6 +132,60 @@ class MixLanguageTest(unittest.TestCase):
             item["key"] for item in self.result("三十首，别太伤感")["items"]
         })
 
+    def test_concise_relax_requests(self):
+        catalog.sync_tracks(self.conn, "synthetic", [
+            child("instrumental", title="器乐曲", genre="Instrumental"),
+        ])
+        for request, limit, instrumental, exclude_sad in (
+            ("来点轻松的歌", 20, False, False),
+            ("来点放松的歌", 20, False, False),
+            ("我想听放松的纯音乐", 20, True, False),
+            ("来点轻松的歌，不要伤感", 20, False, True),
+            ("来几首轻松的歌", 5, False, False),
+            ("来三首轻松的歌曲", 3, False, False),
+            ("想听点轻松的", 20, False, False),
+            ("放点轻松的音乐", 20, False, False),
+        ):
+            with self.subTest(request=request):
+                result = self.result(request)
+                self.assertEqual(result["spec"]["scene"], "relax")
+                self.assertEqual(result["spec"]["limit"], limit)
+                self.assertEqual(result["spec"]["instrumental_only"], instrumental)
+                self.assertEqual(result["spec"]["exclude_labels"], (
+                    ["伤感", "忧伤", "难过", "sad"] if exclude_sad else []
+                ))
+                nav_ids = [item["nav_id"] for item in result["items"]]
+                if instrumental:
+                    self.assertEqual(nav_ids, ["instrumental"])
+                else:
+                    self.assertEqual(len(nav_ids), limit)
+                if exclude_sad:
+                    self.assertNotIn("sad", nav_ids)
+
+    def test_relax_requests_preserve_quotes_and_reject_unsupported_conditions(self):
+        catalog.sync_tracks(self.conn, "synthetic", [
+            child("quoted", title="来点轻松的歌", artist="合成歌手"),
+            child("ambiguous", title="合成歌手", artist="另一位歌手"),
+        ])
+        result = self.result("《来点轻松的歌》")
+        self.assertEqual(result["spec"]["scene"], "")
+        self.assertEqual([item["nav_id"] for item in result["items"]], ["quoted"])
+        result = self.result("来点轻松的歌，歌手「合成歌手」")
+        self.assertEqual(result["spec"]["scene"], "relax")
+        self.assertEqual([item["nav_id"] for item in result["items"]], ["quoted"])
+        with self.assertRaisesRegex(ValueError, "多个同名类型"):
+            self.result("来点轻松的歌，合成歌手")
+        for request in (
+            "不要来点轻松的歌",
+            "来点轻松的歌，不要纯音乐",
+            "来点轻松的歌，不要伤感和纯音乐",
+            "来点轻松的歌，必须没有鼓",
+            "来点轻松的歌手",
+            "来零首轻松的歌",
+        ):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                self.result(request)
+
     def test_constraints_are_composed_or_reported(self):
         for request in (
             "听我喜欢的歌，但不要我喜欢的歌",

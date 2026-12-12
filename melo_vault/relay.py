@@ -38,6 +38,7 @@ _WEB = Path(__file__).with_name("web")
 _SESSION = "melo_relay_session"
 _SESSION_TTL = 12 * 60 * 60
 _MAX_BODY = 64 * 1024
+_PLAYABLE_LIMIT = 100
 _LOGIN_ATTEMPTS = 8
 _TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
 _TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
@@ -335,6 +336,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             ("GET", "/api/state"): self._state,
             ("POST", "/api/mix"): self._mix,
             ("POST", "/api/mixes/save"): self._save_mix,
+            ("POST", "/api/preferences"): self._preferences,
             ("POST", "/api/feedback"): self._feedback,
             ("POST", "/api/sync"): self._sync,
             ("POST", "/api/transport"): self._transport,
@@ -423,13 +425,16 @@ class RelayHandler(BaseHTTPRequestHandler):
 
         rows = self._catalog(conn)
         playable = [row for row in rows.values() if row["playable"]]
-        return {"tracks": len(rows), "playable": len(playable), "mixes": mixes.names(conn), "items": playable[:40]}
+        return {
+            "tracks": len(rows), "playable": len(playable), "mixes": mixes.names(conn),
+            "items": playable[:_PLAYABLE_LIMIT],
+        }
 
     def _mix(self, conn, body):
         source = body.keys() & {"text", "name", "spec"}
         if len(source) > 1 or body.keys() - {"text", "name", "spec", "limit", "playable_only"}:
             raise RequestError(400, "请选择一种选歌条件")
-        limit = integer(body, "limit", 1, 100, default=100 if source else 20)
+        limit = integer(body, "limit", 1, _PLAYABLE_LIMIT, default=_PLAYABLE_LIMIT if source else 20)
         playable_only = boolean(body, "playable_only", default=False)
         if not (source or playable_only):
             raise RequestError(400, "请输入选歌条件或选择已保存的规则")
@@ -505,6 +510,36 @@ class RelayHandler(BaseHTTPRequestHandler):
                 raise RequestError(422, "选歌规则无效，请重新选歌") from None
             return saved | {"mixes": mixes.names(conn)}
 
+    def _feedback_tracks(self, conn, keys):
+        if not keys:
+            return {}
+        client = self.server.client
+        tracks = catalog.tracks(conn, server_key=client.server_key if client else "")
+        by_key = {}
+        for track in tracks:
+            by_key[track["key"]] = track
+            if track["nav_key"]:
+                by_key[track["nav_key"]] = track
+        if any(key not in by_key for key in keys):
+            raise RequestError(404, "找不到曲目")
+        return {key: by_key[key] for key in keys}
+
+    def _preferences(self, conn, body):
+        from . import mixes
+
+        keys = body.get("keys")
+        if body.keys() != {"keys", "scene"} or not isinstance(keys, list) or len(keys) > _PLAYABLE_LIMIT:
+            raise RequestError(400, "请提供场景和最多 100 个曲目标识")
+        keys = [text({"key": key}, "key", 256) for key in keys]
+        scene = text(body, "scene", 120, empty=True)
+        try:
+            scene = require_text(scene, "场景", maximum=120, empty=True)
+        except ValueError:
+            raise RequestError(400, "请求场景无效") from None
+        with db.transaction(conn, write=False):
+            tracks = self._feedback_tracks(conn, keys)
+            return {"states": mixes.preferences(conn, tracks, scene=scene)}
+
     def _feedback(self, conn, body):
         from . import mixes
 
@@ -512,15 +547,25 @@ class RelayHandler(BaseHTTPRequestHandler):
         action = text(body, "action", 16)
         if action not in ("like", "dislike", "avoid", "fit", "snooze", "reset"):
             raise RequestError(400, "反馈操作无效")
-        if key not in self._catalog(conn):
-            raise RequestError(404, "找不到曲目")
+        enabled = boolean(body, "enabled") if "enabled" in body else None
+        if action == "reset" and enabled is not None:
+            raise RequestError(400, "重置反馈不接受 enabled")
         scene = text(body, "scene", 120, default="", empty=True)
         note = text(body, "note", 500, default="", empty=True)
         days = integer(body, "days", 1, 365) if "days" in body else None
-        try:
-            mixes.feedback(conn, key, action, scene=scene, note=note, days=days)
-        except ValueError:
-            raise RequestError(422, "无法保存反馈，请检查反馈条件") from None
+        with db.transaction(conn):
+            track = self._feedback_tracks(conn, [key])[key]
+            options = {}
+            if enabled is not None:
+                options["enabled"] = enabled
+            if track["qq_mid"] is not None:
+                options["track"] = track
+            try:
+                result = mixes.feedback(conn, key, action, scene=scene, note=note, days=days, **options)
+            except ValueError:
+                raise RequestError(422, "无法保存反馈，请检查反馈条件") from None
+        if enabled is not None:
+            return result
         return {"ok": True}
 
     def _sync(self, conn, body):

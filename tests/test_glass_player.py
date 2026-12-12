@@ -1,0 +1,255 @@
+import io
+import json
+import os
+import tempfile
+import unittest
+import wave
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from melo_vault import catalog, db, mixes, navidrome
+from tests.test_browser_playback import BrowserFixture, wait_for
+from tests.test_catalog import snapshot, song
+from tests.test_relay import Upstream
+
+
+@unittest.skipUnless(os.environ.get("MELO_TEST_BROWSER") == "1", "Requires Playwright and Chromium")
+class GlassPlayerTest(BrowserFixture):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        client = Upstream()
+        data = io.BytesIO()
+        with wave.open(data, "wb") as stream:
+            stream.setparams((1, 1, 8000, 0, "NONE", "not compressed"))
+            stream.writeframes(b"\x80" * (8000 * 90))
+        client.audio, client.content_type = data.getvalue(), "audio/wav"
+        (self.home / "navidrome.json").touch(mode=0o600)
+        self.enterContext(patch.object(navidrome.Client, "from_home", return_value=client))
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, client.server_key, [
+                {"id": str(index), "title": "午后" + str(index) + "很长的歌名" * 8,
+                 "artist": "漫长而温柔的夏夜" * 7, "album": "合辑", "duration": 90}
+                for index in range(100)
+            ])
+            mixes.save(conn, "通勤", {"limit": 3})
+        self.start_browser()
+
+    def test_responsive_library_respects_reduced_motion_and_stays_playable(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, tracks=100)
+        page.emulate_media(reduced_motion="reduce", color_scheme="dark")
+        for width, height in ((320, 648), (390, 844), (844, 390), (768, 1024), (1440, 900)):
+            with self.subTest(width=width, height=height):
+                page.set_viewport_size({"width": width, "height": height})
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                expect(page.locator("#request")).to_be_visible()
+                if height >= 648:
+                    expect(page.locator("#results [data-play-key]").first).to_be_in_viewport()
+        self.assertEqual(page.evaluate("""document.getAnimations().filter(animation =>
+            animation.playState === 'running' && animation.effect.getTiming().iterations === Infinity
+        ).length"""), 0)
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.click("#play-all")
+        self.playing(page)
+        page.click("#queue-panel")
+        expect(page.locator("#queue-list li")).to_have_count(100)
+        page.click("#saved")
+        page.get_by_role("button", name="通勤", exact=True).click()
+        expect(page.locator("#results .result")).to_have_count(3)
+        self.assertEqual(len(page.request.get(self.url + "api/state").json()["items"]), 100)
+        self.assertFalse(page.locator("#audio").evaluate("audio => audio.paused"))
+        self.assertFalse(self.errors)
+
+    def test_favorite_reverses_without_clearing_another_preference(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, tracks=100)
+        page.click("#play-all")
+        self.playing(page)
+        favorite = page.locator("#heart")
+        expect(favorite).to_be_enabled()
+        favorite.click()
+        expect(favorite).to_have_attribute("aria-pressed", "true")
+        item = page.request.get(self.url + "api/state").json()["items"][0]
+        with closing(db.connect(self.home)) as conn:
+            mixes.feedback(conn, item["key"], "avoid", scene="睡前")
+        page.reload()
+        page.locator("#claim").click()
+        self.playing(page)
+        expect(favorite).to_have_attribute("aria-pressed", "true")
+        favorite.click()
+        expect(favorite).to_have_attribute("aria-pressed", "false")
+        with closing(db.connect(self.home)) as conn:
+            spec = {"keys": [item["key"]]}
+            self.assertEqual(mixes.generate(conn, spec | {"liked_only": True})["items"], [])
+            self.assertEqual(mixes.generate(conn, spec | {"scene": "睡前"})["items"], [])
+            self.assertEqual(len(mixes.generate(conn, spec)["items"]), 1)
+        self.assertFalse(self.errors)
+
+    def test_slow_selection_does_not_steal_focus_or_switch_the_queue(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, tracks=100)
+        page.click("#play-all")
+        self.playing(page)
+        blocked = []
+        page.route("**/api/mix", lambda route: blocked.append(route))
+        page.fill("#request", "来三首")
+        with page.expect_request("**/api/mix"):
+            page.click("#generate")
+        wait_for(page, "() => document.body.dataset.busy === 'true'")
+        self.assertEqual(len(blocked), 1)
+        page.click("#queue-panel")
+        expect(page.locator("#queue-list")).to_be_visible()
+        blocked.pop().continue_()
+        wait_for(page, "() => document.body.dataset.busy !== 'true'")
+        expect(page.locator("#queue-list")).to_be_visible()
+        self.assertFalse(page.locator("#audio").evaluate("audio => audio.paused"))
+        self.assertFalse(self.errors)
+
+    def test_recent_feedback_and_device_menu_are_safe_on_a_narrow_screen(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, tracks=100)
+        page.set_viewport_size({"width": 360, "height": 740})
+        menu = page.locator("#device-trigger")
+        menu.click()
+        expect(page.locator("#device-panel")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(page.locator("#logout")).to_be_hidden()
+        expect(menu).to_be_focused()
+        row = page.locator("#results .result").first
+        row.locator("summary").click()
+        expect(row.locator(".track-info")).to_be_visible()
+        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        with page.expect_response("**/api/feedback") as ack:
+            row.locator('[data-action="like"]').click()
+        self.assertTrue(ack.value.ok)
+        expect(row.locator('[data-action="like"]')).to_have_attribute("aria-pressed", "true")
+        expect(page.locator("#heart")).to_have_attribute("aria-pressed", "true")
+        row.locator("summary").click()
+        expect(row.locator(".track-info")).to_be_hidden()
+        self.assertFalse(self.errors)
+
+    def test_private_http_fallback_selects_the_command_and_never_the_password(self):
+        from playwright.sync_api import expect
+
+        page = self.chromium.new_page(viewport={"width": 360, "height": 700})
+        self.addCleanup(page.close)
+        page.add_init_script("""
+            Object.defineProperty(navigator, "clipboard", { value: undefined });
+            document.execCommand = () => false;
+        """)
+        page.goto(self.url)
+        page.fill("#password", self.password)
+        page.locator("#login-help summary").click()
+        page.locator("#copy-command").click()
+        expect(page.locator("#copy-status")).to_contain_text("复制")
+        selected = page.evaluate("""() => {
+            const current = document.activeElement;
+            if (current instanceof HTMLInputElement || current instanceof HTMLTextAreaElement)
+                return current.value.slice(current.selectionStart, current.selectionEnd);
+            return window.getSelection().toString();
+        }""")
+        self.assertEqual(selected.strip(), "melo connect --relay --copy-password")
+        self.assertNotIn(self.password, page.inner_text("body"))
+        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+
+    def test_qq_link_preserves_active_row_heart_and_current_occurrence(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, tracks=100)
+        page.click("#play-all")
+        self.playing(page)
+        before = page.request.get(self.url + "api/state").json()
+        original = before["items"][0]["key"]
+        fixture = self.home / "songs.json"
+        fixture.write_text(json.dumps(snapshot(songs=[song("relinked", title="重新关联的歌")])))
+
+        with closing(db.connect(self.home)) as conn:
+            catalog.import_qq(conn, fixture)
+            catalog.set_match(conn, "confirm", "relinked", original)
+        page.reload()
+        page.locator("#claim").click()
+        self.playing(page)
+        row = page.locator('#results li[data-key="qq:relinked"]')
+        expect(row).to_have_attribute("aria-current", "true")
+        page.click("#heart")
+        expect(page.locator("#heart")).to_have_attribute("aria-pressed", "true")
+        row.locator("summary").click()
+        expect(row.locator('[data-action="like"]')).to_have_attribute("aria-pressed", "true")
+        row.locator("button.song").click()
+        wait_for(page, "document.querySelector('#audio').paused")
+        after = page.request.get(self.url + "api/state").json()
+        self.assertEqual(after["epoch"], before["epoch"] + 1)
+        self.assertEqual(after["items"][0]["key"], original)
+        self.assertFalse(self.errors)
+
+    def test_late_mix_keeps_reading_position_until_opened(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, tracks=100)
+        held = []
+        page.route("**/api/mix", lambda route: held.append(route))
+        page.fill("#request", "来三首")
+        with page.expect_request("**/api/mix"):
+            page.click("#generate")
+        view = page.locator("#library-view")
+        view.evaluate("view => { view.scrollTop = 1500; }")
+        with page.expect_response("**/api/mix"):
+            held.pop().continue_()
+        wait_for(page, "() => document.body.dataset.busy !== 'true'")
+        self.assertEqual(view.evaluate("view => view.scrollTop"), 1500)
+        page.click("#catalog")
+        expect(page.locator("#results .result")).to_have_count(3)
+        self.assertEqual(view.evaluate("view => view.scrollTop"), 0)
+        self.assertFalse(self.errors)
+
+    def test_sync_keeps_an_in_progress_save_form(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, tracks=100)
+        page.fill("#request", "来三首")
+        page.click("#generate")
+        expect(page.locator("#results .result")).to_have_count(3)
+        held = []
+        page.route("**/api/sync", lambda route: held.append(route))
+        with page.expect_request("**/api/sync"):
+            page.click("#sync")
+        page.click("#save-toggle")
+        page.fill("#mix-name", "没有写完")
+        with page.expect_response("**/api/mix"):
+            held.pop().fulfill(json=page.request.get(self.url + "api/home").json())
+        wait_for(page, "() => document.body.dataset.busy !== 'true'")
+        expect(page.locator("#save-toggle")).to_have_attribute("aria-expanded", "true")
+        expect(page.locator("#mix-name")).to_be_focused()
+        expect(page.locator("#mix-name")).to_have_value("没有写完")
+        self.assertFalse(self.errors)
+
+    def test_opening_deferred_results_supersedes_in_flight_sync(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, tracks=100)
+        page.fill("#request", "来三首")
+        page.click("#generate")
+        expect(page.locator("#results .result")).to_have_count(3)
+        held = []
+        page.route("**/api/mix", lambda route: held.append(route))
+        page.fill("#request", "来五首")
+        with page.expect_request("**/api/mix"):
+            page.click("#generate")
+        page.focus("#request")
+        held.pop().continue_()
+        expect(page.locator("#catalog")).to_have_text("看结果")
+        refreshed = page.request.get(self.url + "api/home").json()
+        page.route("**/api/sync", lambda route: route.fulfill(json=refreshed))
+        with page.expect_request("**/api/mix"):
+            page.click("#sync")
+        page.click("#catalog")
+        expect(page.locator("#results .result")).to_have_count(5)
+        held.pop().continue_()
+        expect(page.locator("#sync")).to_be_enabled()
+        expect(page.locator("#results .result")).to_have_count(5)
+        self.assertFalse(self.errors)

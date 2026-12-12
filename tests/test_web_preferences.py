@@ -78,6 +78,7 @@ class BrowserPreferencesTest(unittest.TestCase):
         with self.page.expect_response(lambda response: response.url.endswith("/api/mix")) as received:
             self.page.click(selector)
         self.assertTrue(received.value.ok, received.value.text())
+        expect(self.page.locator("#save-toggle")).to_be_visible()
         expect(self.page.locator("#save-mix")).to_be_enabled()
         return received.value.json()
 
@@ -111,8 +112,8 @@ class BrowserPreferencesTest(unittest.TestCase):
         standalone = self.text_preview("换一批")
         self.assertEqual(standalone["spec"]["mode"], "random")
         self.assertTrue(standalone["spec"]["seed"])
-        self.page.select_option("#saved", label="练习原版")
-        original = self.select("#open-saved")
+        self.page.click("#saved")
+        original = self.select('#saved-list [data-name="练习原版"]')
         self.assertEqual(original["spec"]["target_minutes"], 1)
         first = self.api("/api/transport", {
             "action": "load", "device": "test", "label": "测试设备", "epoch": 0,
@@ -126,10 +127,12 @@ class BrowserPreferencesTest(unittest.TestCase):
         })
         next_preview = self.text_preview("换一批")
         self.assertNotEqual(next_preview["spec"]["seed"], refreshed["spec"]["seed"])
+        self.page.click("#save-toggle")
         self.page.fill("#mix-name", "练习换一批")
         self.page.click("#save-mix")
         self.page.get_by_text("已保存选歌规则「练习换一批」", exact=True).wait_for()
-        replayed = self.select("#open-saved")
+        self.page.click("#saved")
+        replayed = self.select('#saved-list [data-name="练习换一批"]')
         self.assertEqual(replayed["spec"], next_preview["spec"])
         self.assertEqual(replayed["items"], next_preview["items"])
         self.assertEqual(self.api("/api/mix", {"name": "练习原版"})["spec"], original["spec"])

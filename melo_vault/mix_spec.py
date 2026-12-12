@@ -326,6 +326,19 @@ def parse(conn, text: str, *, tracks=None) -> dict:
             scope = default_scope
         append_playlist(operation, scope, reference)
 
+    def relax_request(match):
+        assign("scene", "relax")
+        count = match["count"]
+        if count is not None:
+            assign("limit", 5 if count == "几" else _number(count))
+        if match["instrumental"]:
+            assign("instrumental_only", True)
+
+    consume(
+        rf"^(?:来\s*(?:(?P<count>几|{_NUM})\s*首|点)|(?:我)?想听\s*点?|放\s*点)\s*"
+        r"(?:轻松|放松)的(?:(?P<instrumental>纯音乐)|歌曲|音乐|歌)?(?=\s*(?:$|[,，。！？?、；;]))",
+        relax_request,
+    )
     consume(r"(?:参考|优先)(?:从)?\s*(?:" + _OLD + r")?\s*" + _LIST_SCOPE + _LIST,
             lambda m: append_playlist("prefer", "history", m[1]))
     consume(r"(?:参考|优先)(?:从)?\s*(?:备考\s*)?(?:以前|过去|曾经)\s*(?:的?\s*(?:备考|准备)\s*)?"

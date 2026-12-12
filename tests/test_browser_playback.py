@@ -212,12 +212,12 @@ class BrowserPlaybackTest(BrowserFixture):
         desktop = self.page(self.chromium)
         iphone = self.page(webkit, "iPhone 14")
         android = self.page(self.chromium, "Pixel 7")
-        desktop.select_option("#saved", label="复习")
-        desktop.click("#open-saved")
+        desktop.click("#saved")
+        desktop.get_by_role("button", name="复习", exact=True).click()
         links = desktop.locator("#results a")
         self.assertEqual(links.first.get_attribute("href"), "https://i2.y.qq.com/a/song/qqDemo")
         self.assertTrue(desktop.is_disabled("#play-all"))
-        desktop.click("#catalog")
+        desktop.click("#restore-catalog")
         desktop.click("#play-all")
         self.playing(desktop)
         desktop.evaluate("""() => {
@@ -247,13 +247,14 @@ class BrowserPlaybackTest(BrowserFixture):
         desktop.get_by_text("已记录", exact=True).wait_for(state="visible")
         desktop.locator('[data-action="reset"]').first.click()
         desktop.get_by_text("已清除偏好", exact=True).wait_for(state="visible")
+        desktop.click("#device-trigger")
         desktop.click("#logout")
         desktop.locator("#login-form").wait_for(state="visible")
         self.assertEqual(self.errors, [])
 
     def test_last_song_finishes_and_is_counted_once(self):
         page = self.page(self.chromium)
-        page.locator("[data-play-key]").last.click()
+        page.locator("#results [data-play-key]").last.click()
         self.playing(page)
         page.evaluate("""() => {
             const seek = document.getElementById('seek');
@@ -273,6 +274,7 @@ class BrowserPlaybackTest(BrowserFixture):
         page.click("#play-all")
         self.playing(page)
         original = page.request.get(self.url + "api/state").json()
+        page.click("#device-trigger")
         page.click("#logout")
         page.locator("#login-form").wait_for(state="visible")
         page.fill("#password", self.password)
@@ -305,9 +307,12 @@ class BrowserPlaybackTest(BrowserFixture):
         page.locator('#shuffle[aria-pressed="true"]').wait_for()
         shuffled = page.request.get(self.url + "api/state").json()
         self.assertEqual(shuffled["items"], [original["items"][0], *reversed(original["items"][1:])])
-        self.assertEqual(page.locator("#queue-list li").all_text_contents(), [
-            item["title"] + (" / " + "、".join(item["artists"]) if item["artists"] else "")
-            for item in shuffled["items"]
+        page.click("#queue-panel")
+        self.assertEqual(page.locator("#queue-list .track-title").all_text_contents(), [
+            item["title"] for item in shuffled["items"]
+        ])
+        self.assertEqual(page.locator("#queue-list .track-meta").all_text_contents(), [
+            "、".join(item["artists"]) for item in shuffled["items"]
         ])
         before_end = [call.kwargs["state"] for call in self.reports.call_args_list if call.args == ("reportPlayback",)]
         self.assertEqual([state for state in before_end if state in ("starting", "stopped")], ["starting"])

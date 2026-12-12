@@ -117,23 +117,26 @@ def names(conn) -> list[str]:
     return [row["name"] for row in conn.execute("SELECT name FROM mix_saved ORDER BY name")]
 
 
-def feedback(conn, key, action, *, scene="", note="", days=None) -> dict:
-    """Record feedback for one recording and scene. Reset clears that scope."""
+def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, track=None) -> dict:
+    """Record feedback for one recording and scene, or explicitly set or remove an action."""
     if not isinstance(action, str) or action not in (*_ACTION_SLOT, "reset"):
         raise ValueError("反馈动作需要 like、dislike、snooze、skip、fit、avoid 或 reset")
+    if enabled is not None and type(enabled) is not bool:
+        raise ValueError("enabled 需要布尔值")
     scene = canonical_scene(scene)
     note = require_text(note, "备注", maximum=1000, empty=True)
     if days is not None and (type(days) is not int or not 1 <= days <= 36500):
         raise ValueError("反馈天数需要 1 至 36500 的整数")
-    if action == "reset" and (days is not None or note):
+    if action == "reset" and (days is not None or note or enabled is not None):
         raise ValueError("重置反馈只接受曲目标识和场景")
     if days is None:
         days = _TEMPORARY_DAYS.get(action)
-    now = datetime.now(UTC)
-    expires = (now + timedelta(days=days)).isoformat() if days is not None else None
-
     with transaction(conn):
-        track = _resolve_track(conn, key)
+        scoped_track = track is not None
+        if track is None:
+            track = _resolve_track(conn, key)
+        now = datetime.now(UTC)
+        expires = (now + timedelta(days=days)).isoformat() if days is not None else None
         aliases = _keys(track)
         placeholders = ", ".join("?" for _ in aliases)
         conn.execute("""
@@ -149,13 +152,24 @@ def feedback(conn, key, action, *, scene="", note="", days=None) -> dict:
             conn.execute(f"DELETE FROM mix_feedback WHERE {condition}", (*aliases, scene))
         else:
             slot = _ACTION_SLOT[action]
-            conn.execute(
-                f"DELETE FROM mix_feedback WHERE {condition} AND slot = ?", (*aliases, scene, slot)
-            )
+            condition += " AND slot = ?"
+            params = (*aliases, scene, slot)
+            if enabled is not None:
+                rows = conn.execute(f"SELECT * FROM mix_feedback WHERE {condition}", params)
+                current = _active_feedback(rows, {scene}, now).get((scene, slot))
+                selected = current is not None and current["action"] == action
+                if selected == enabled:
+                    return {"ok": True, "removed": False}
+            conn.execute(f"DELETE FROM mix_feedback WHERE {condition}", params)
+            if enabled is False:
+                return {"ok": True, "removed": True}
+            target = track["nav_key"] if scoped_track and track["nav_key"] else track["key"]
             conn.execute("""
                 INSERT INTO mix_feedback (track_key, scene, slot, action, note, recorded_at, expires_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (track["key"], scene, slot, action, note, now.isoformat(), expires))
+            """, (target, scene, slot, action, note, now.isoformat(), expires))
+    if enabled is True:
+        return {"ok": True, "removed": False}
     return {
         "ok": True, "key": track["key"], "action": action,
         "scene": scene, "expires_at": expires,
@@ -192,12 +206,51 @@ def annotate(conn, key, *, tags=None, scene="", note="") -> dict:
     }
 
 
-def _feedback_rows(conn):
+def _feedback_rows(conn, *, aliases=None):
     rows = defaultdict(list)
     if _table_exists(conn, "mix_feedback"):
-        for row in conn.execute("SELECT * FROM mix_feedback"):
+        query = "SELECT * FROM mix_feedback"
+        if aliases is not None:
+            placeholders = ", ".join("?" for _ in aliases)
+            query += f" WHERE track_key IN ({placeholders})"
+        for row in conn.execute(query, tuple(aliases or ())):
             rows[row["track_key"]].append(dict(row))
     return rows
+
+
+def _active_feedback(rows, scopes, now):
+    latest = {}
+    for row in rows:
+        if row["scene"] not in scopes:
+            continue
+        recorded = _timestamp(row["recorded_at"])
+        if recorded is None or recorded > now:
+            continue
+        slot = (row["scene"], row["slot"])
+        if slot not in latest or recorded > latest[slot][0]:
+            latest[slot] = (recorded, row)
+    return {
+        slot: row for slot, (_, row) in latest.items()
+        if not row["expires_at"] or (expiry := _timestamp(row["expires_at"])) is not None and expiry > now
+    }
+
+
+def preferences(conn, tracks, *, scene=""):
+    """Return explicit action names for the supplied, account-scoped track mapping."""
+    scene = canonical_scene(scene)
+    aliases = {alias for track in tracks.values() for alias in _keys(track)}
+    if not aliases:
+        return {}
+    rows = _feedback_rows(conn, aliases=aliases)
+    now = datetime.now(UTC)
+    states = {}
+    for key, track in tracks.items():
+        active = _active_feedback((row for alias in _keys(track) for row in rows[alias]), {"", scene}, now)
+        states[key] = {
+            "global": sorted(row["action"] for row in active.values() if not row["scene"]),
+            "scene": sorted(row["action"] for row in active.values() if scene and row["scene"] == scene),
+        }
+    return states
 
 
 def _annotation_rows(conn, now):
@@ -304,19 +357,10 @@ class Evidence:
             feature_scopes.add("less_vocals")
         if spec.prefer_steady:
             feature_scopes.add("steady")
-        accepted_scopes = scopes | feature_scopes
-        feedback = {}
-        for key in aliases:
-            for row in feedback_rows[key]:
-                if row["scene"] not in accepted_scopes or _timestamp(row["recorded_at"]) > now:
-                    continue
-                slot = (row["scene"], row["slot"])
-                if slot not in feedback or row["recorded_at"] > feedback[slot]["recorded_at"]:
-                    feedback[slot] = row
-        active = [
-            row for row in feedback.values()
-            if not row["expires_at"] or _timestamp(row["expires_at"]) > now
-        ]
+        feedback = _active_feedback(
+            (row for key in aliases for row in feedback_rows[key]), scopes | feature_scopes, now,
+        )
+        active = feedback.values()
         annotations = [
             row for key in aliases for row in annotation_rows[key]
             if row["scene"] in scopes and row["enabled"]
@@ -334,8 +378,7 @@ class Evidence:
         signal = signals.get(track["server_key"], {}).get(track["nav_id"], {})
         listening_seen = _timestamp(signal.get("last_seen"))
         last_played = max(filter(None, (_timestamp(track["last_played"]), listening_seen)), default=None)
-        global_preference = feedback.get(("", "preference"))
-        active_preference = global_preference if global_preference in active else None
+        active_preference = feedback.get(("", "preference"))
         liked = (
             active_preference["action"] == "like" if active_preference
             else bool(track["liked"] or track["starred"])
