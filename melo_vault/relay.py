@@ -1,0 +1,597 @@
+"""Loopback-only selection and browser handoff service.
+
+CLI integration calls register() and packages web/index.html, app.css and app.js.
+The listener password lives in HOME/listener.password, separate from Navidrome.
+The optional HOME/runtime/private.url supplies the Tailscale host and scheme.
+"""
+
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import secrets
+import stat
+import time
+from collections import deque
+from contextlib import closing
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+
+from . import catalog, db, relay_state
+from .relay_state import RequestError, boolean, integer, text
+
+_STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+}
+_WEB = Path(__file__).with_name("web")
+_SESSION = "melo_relay_session"
+_SESSION_TTL = 12 * 60 * 60
+_MAX_BODY = 64 * 1024
+_LOGIN_ATTEMPTS = 8
+_TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_BYTE_RANGE = re.compile(r"bytes=(\d{0,18})-(\d{0,18})", re.ASCII)
+_CONTENT_RANGE = re.compile(r"bytes (\d{1,18})-(\d{1,18})/(\d{1,18})", re.ASCII)
+_UNSATISFIED_RANGE = re.compile(r"bytes \*/\d{1,18}", re.ASCII)
+
+
+def _private_text(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_nlink != 1 or info.st_mode & 0o077
+        ):
+            raise ValueError("接力配置必须是当前用户独占的私有普通文件")
+        data = handle.read(4097)
+    if len(data) > 4096 or b"\0" in data:
+        raise ValueError("接力配置内容无效")
+    return data.decode("utf-8").strip()
+
+
+def _private_origin(home, port):
+    try:
+        value = _private_text(home / "runtime" / "private.url")
+    except FileNotFoundError:
+        return None
+    origin = urlsplit(value)
+    hostname = origin.hostname
+    if (
+        origin.scheme not in ("http", "https") or not hostname
+        or origin.username is not None or origin.password is not None
+        or origin.path not in ("", "/") or origin.query or origin.fragment
+        or origin.port not in (None, 4533, port)
+    ):
+        raise ValueError("私网接力地址无效")
+    if hostname in {"localhost", "127.0.0.1", "::1"}:
+        return None
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,}ts\.net", hostname):
+            raise ValueError("私网接力地址必须属于 Tailscale") from None
+        host = hostname
+    else:
+        if ip not in _TAILSCALE_V4 and ip not in _TAILSCALE_V6:
+            raise ValueError("私网接力地址必须属于 Tailscale")
+        host = f"[{ip}]" if ip.version == 6 else str(ip)
+    return f"{host}:{port}", origin.scheme
+
+
+def _media_error():
+    return RequestError(502, "无法连接音乐服务或音乐服务请求失败")
+
+
+class Sessions:
+    def __init__(self, password):
+        self.password = self.digest(password)
+        self.tokens = {}
+        self.failures = deque()
+        self.lock = Lock()
+
+    @staticmethod
+    def digest(value):
+        return hashlib.sha256(value.encode("utf-8")).digest()
+
+    def login(self, password, previous, host):
+        with self.lock:
+            now = time.monotonic()
+            while self.failures and self.failures[0] <= now - 60:
+                self.failures.popleft()
+            if len(self.failures) >= _LOGIN_ATTEMPTS:
+                raise RequestError(429, "登录尝试过多，请稍后再试")
+            if not secrets.compare_digest(self.password, self.digest(password)):
+                self.failures.append(now)
+                raise RequestError(401, "口令不正确")
+            self.tokens = {token: session for token, session in self.tokens.items() if session[1] > now}
+            self._remove(previous, host)
+            if len(self.tokens) >= 128:
+                del self.tokens[next(iter(self.tokens))]
+            token = secrets.token_urlsafe(32)
+            self.tokens[token] = (host, now + _SESSION_TTL)
+            return token
+
+    def authorized(self, token, host):
+        with self.lock:
+            session = self.tokens.get(token)
+            return bool(session and session[0] == host and session[1] > time.monotonic())
+
+    def logout(self, token, host):
+        with self.lock:
+            self._remove(token, host)
+
+    def _remove(self, token, host):
+        if token in self.tokens and self.tokens[token][0] == host:
+            del self.tokens[token]
+
+
+class RelayServer(ThreadingHTTPServer):
+    def __init__(self, home, port):
+        self.home = Path(home)
+        with closing(db.connect(self.home)) as conn:
+            relay_state.initialize(conn)
+        try:
+            password = _private_text(self.home / "listener.password")
+        except (OSError, ValueError):
+            raise ValueError("无法读取私有听众口令文件") from None
+        if not password or len(password) > 4096:
+            raise ValueError("听众口令不能为空或过长")
+        self.sessions = Sessions(password)
+        self.transport_lock = Lock()
+        self.client = self._client()
+        identity = [self.client.server_key, self.client.username] if self.client else []
+        self.account = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        super().__init__(("127.0.0.1", port), RelayHandler)
+        try:
+            actual_port = self.server_port
+            self.hosts = {
+                f"127.0.0.1:{actual_port}": "http",
+                f"localhost:{actual_port}": "http",
+                f"[::1]:{actual_port}": "http",
+            }
+            private = _private_origin(self.home, actual_port)
+            if private:
+                hostname, scheme = private
+                self.hosts[hostname] = scheme
+            for authority, scheme in list(self.hosts.items()):
+                if actual_port == (443 if scheme == "https" else 80):
+                    self.hosts[authority.rsplit(":", 1)[0]] = scheme
+        except (OSError, ValueError):
+            self.server_close()
+            raise ValueError("无法读取有效的私网接力地址") from None
+
+    def _client(self):
+        try:
+            (self.home / "navidrome.json").lstat()
+        except FileNotFoundError:
+            return None
+        from . import navidrome
+
+        try:
+            return navidrome.Client.from_home(self.home)
+        except (OSError, ValueError):
+            raise ValueError("无法读取音乐服务配置") from None
+
+    def get_request(self):
+        sock, address = super().get_request()
+        sock.settimeout(10)
+        return sock, address
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+class RelayHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", (
+            "default-src 'none'; script-src 'self'; style-src 'self'; "
+            "img-src 'self'; media-src 'self'; connect-src 'self'; "
+            "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        ))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        super().end_headers()
+
+    def send_error(self, code, message=None, explain=None):
+        self._json({"error": "HTTP 请求无效"}, code)
+
+    def _start(self, status, headers):
+        self._responded = True
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+
+    def _send(self, status, raw, content_type, headers):
+        self._start(status, {"Content-Type": content_type, "Content-Length": str(len(raw)), **headers})
+        if self.command != "HEAD":
+            self.wfile.write(raw)
+
+    def _json(self, payload, status=200, **headers):
+        raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        self._send(status, raw, "application/json; charset=utf-8", headers)
+
+    def do_GET(self):
+        self._dispatch()
+
+    def do_HEAD(self):
+        self._dispatch()
+
+    def do_POST(self):
+        self._dispatch()
+
+    def _dispatch(self):
+        self._responded = False
+        try:
+            self._route()
+        except RequestError as exc:
+            if not self._responded:
+                self._json(exc.payload, exc.status)
+        except Exception:
+            if not self._responded:
+                self._json({"error": "接力服务暂时无法处理请求"}, 500)
+
+    def _check_origin(self, *, required):
+        origins = self.headers.get_all("Origin", [])
+        expected = f"{self.server.hosts[self.host]}://{self.host}"
+        if (required or origins) and origins != [expected]:
+            raise RequestError(403, "请求来源不受信任")
+
+    def _route(self):
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1 or hosts[0].lower() not in self.server.hosts:
+            raise RequestError(403, "接力地址不受信任")
+        self.host = hosts[0].lower()
+        try:
+            url = urlsplit(self.path)
+        except ValueError:
+            raise RequestError(400, "请求地址无效") from None
+        if url.scheme or url.netloc or url.fragment or (url.query and url.path != "/api/audio"):
+            raise RequestError(400, "请求地址无效")
+        method, path = self.command, url.path
+
+        if path in _STATIC and method in ("GET", "HEAD"):
+            filename, content_type = _STATIC[path]
+            try:
+                raw = (_WEB / filename).read_bytes()
+            except FileNotFoundError:
+                raise RequestError(404, "页面资源不存在") from None
+            self._send(200, raw, content_type, {})
+            return
+        if not path.startswith("/api/"):
+            raise RequestError(404, "请求地址不存在")
+
+        self._check_origin(required=method == "POST")
+        token = self._token()
+        if method == "POST" and path == "/api/login":
+            password = text(self._body(), "password", 4096)
+            token = self.server.sessions.login(password, token, self.host)
+            self._json({"ok": True}, **self._cookie(token))
+            return
+        if not self.server.sessions.authorized(token, self.host):
+            raise RequestError(401, "请先登录")
+        if method == "POST" and path == "/api/logout":
+            self._body()
+            self.server.sessions.logout(token, self.host)
+            self._json({"ok": True}, **self._cookie(""))
+            return
+        if method in ("GET", "HEAD") and path == "/api/audio":
+            self._audio(url.query)
+            return
+
+        operations = {
+            ("GET", "/api/home"): self._home,
+            ("GET", "/api/state"): self._state,
+            ("POST", "/api/mix"): self._mix,
+            ("POST", "/api/feedback"): self._feedback,
+            ("POST", "/api/sync"): self._sync,
+            ("POST", "/api/transport"): self._transport,
+        }
+        operation = operations.get((method, path))
+        if operation is None:
+            raise RequestError(404, "请求地址不存在")
+        body = self._body() if method == "POST" else {}
+        with closing(db.connect(self.server.home)) as conn:
+            result = operation(conn, body)
+        self._json(result)
+
+    def _token(self):
+        cookies = self.headers.get_all("Cookie", [])
+        if len(cookies) == 1:
+            jar = SimpleCookie()
+            try:
+                jar.load(cookies[0])
+            except CookieError:
+                return ""
+            if _SESSION in jar:
+                return jar[_SESSION].value
+        return ""
+
+    def _cookie(self, token):
+        secure = "; Secure" if self.server.hosts[self.host] == "https" else ""
+        age = _SESSION_TTL if token else 0
+        return {"Set-Cookie": f"{_SESSION}={token}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict{secure}"}
+
+    def _body(self):
+        if self.headers.get_all("Transfer-Encoding"):
+            raise RequestError(400, "请求编码无效")
+        if len(self.headers.get_all("Content-Type", [])) != 1 or self.headers.get_content_type() != "application/json":
+            raise RequestError(415, "请求必须使用 JSON")
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
+            raise RequestError(400, "请求长度无效")
+        length = int(lengths[0])
+        if length > _MAX_BODY:
+            raise RequestError(413, "请求内容过长")
+        try:
+            raw = self.rfile.read(length)
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, ValueError, RecursionError):
+            raise RequestError(400, "请求 JSON 无效") from None
+        if len(raw) != length or not isinstance(body, dict):
+            raise RequestError(400, "请求 JSON 无效")
+        return body
+
+    def _catalog(self, conn):
+        client = self.server.client
+        rows = {}
+        for track in catalog.tracks(conn):
+            own = bool(client and track["server_key"] == client.server_key)
+            if not own and not track["qq_mid"]:
+                continue
+            playable = bool(own and track["nav_id"] and not track["missing"])
+            row = {
+                "key": track["key"],
+                "title": track["title"],
+                "artists": track["artists"],
+                "album": track["album"] or "",
+                "duration": (track["duration"] or 0) if own else 0,
+                "playable": playable,
+                "reasons": [],
+            }
+            if own and track["nav_id"]:
+                row["nav_id"] = track["nav_id"]
+            if track["qq_mid"]:
+                row["qq_mid"] = track["qq_mid"]
+            rows[row["key"]] = row
+        return rows
+
+    def _home(self, conn, body):
+        from . import mixes
+
+        rows = self._catalog(conn)
+        playable = [row for row in rows.values() if row["playable"]]
+        return {"tracks": len(rows), "playable": len(playable), "mixes": mixes.names(conn), "items": playable[:40]}
+
+    def _mix(self, conn, body):
+        from . import mixes
+
+        limit = integer(body, "limit", 1, 100, default=20)
+        playable_only = boolean(body, "playable_only", default=False)
+        rows = self._catalog(conn)
+        by_text, by_name = "text" in body, "name" in body
+        if (by_text and by_name) or not (by_text or by_name or playable_only):
+            raise RequestError(400, "请输入选歌条件或选择已保存的规则")
+        if not by_text and not by_name:
+            items = [row for row in rows.values() if row["playable"]]
+            return {"items": items[:limit], "warnings": [], "scene": ""}
+        try:
+            spec = (
+                mixes.parse(conn, text(body, "text", 500)) if by_text
+                else mixes.load(conn, text(body, "name", 120))
+            )
+            spec = {**spec, "limit": limit}
+            if "playable_only" in body:
+                spec["playable_only"] = playable_only
+            result = mixes.generate(conn, spec)
+        except RequestError:
+            raise
+        except ValueError:
+            raise RequestError(422, "无法生成歌单，请检查选歌条件或规则名称") from None
+        items = []
+        for match in result["items"]:
+            row = rows.get(match["key"])
+            if row is None or (playable_only and not row["playable"]):
+                continue
+            details = {}
+            if not match.get("nav_id") or match["nav_id"] == row.get("nav_id"):
+                details = {key: match[key] for key in ("reasons", "score") if key in match}
+            items.append(row | details)
+        return {"items": items[:limit], "warnings": result["warnings"], "scene": result["spec"].get("scene", "")}
+
+    def _feedback(self, conn, body):
+        from . import mixes
+
+        key = text(body, "key", 256)
+        action = text(body, "action", 16)
+        if action not in ("like", "avoid", "fit", "snooze", "reset"):
+            raise RequestError(400, "反馈操作无效")
+        if key not in self._catalog(conn):
+            raise RequestError(404, "找不到曲目")
+        scene = text(body, "scene", 120, default="", empty=True)
+        note = text(body, "note", 500, default="", empty=True)
+        days = integer(body, "days", 1, 365) if "days" in body else None
+        try:
+            mixes.feedback(conn, key, action, scene=scene, note=note, days=days)
+        except ValueError:
+            raise RequestError(422, "无法保存反馈，请检查反馈条件") from None
+        return {"ok": True}
+
+    def _sync(self, conn, body):
+        from . import listening, navidrome
+
+        client = self.server.client
+        if client is None:
+            raise RequestError(422, "请先配置音乐服务")
+        try:
+            navidrome.sync(conn, client)
+            listening.ingest(conn, self.server.home, client.server_key, client.username)
+        except Exception:
+            raise _media_error() from None
+        return self._home(conn, body)
+
+    def _state(self, conn, body):
+        return relay_state.read(conn, self.server.account).public()
+
+    def _transport(self, conn, body):
+        request = relay_state.Transport.parse(body)
+        rows = None
+
+        def lookup(key):
+            nonlocal rows
+            if rows is None:
+                rows = self._catalog(conn)
+            return rows.get(key)
+
+        with self.server.transport_lock:
+            playback, events = relay_state.apply(conn, self.server.account, request, lookup)
+            failed = False
+            for nav_id, state, position in events:
+                try:
+                    self.server.client.call(
+                        "reportPlayback", mediaId=nav_id, mediaType="song",
+                        state=state, positionMs=position,
+                    )
+                except Exception:
+                    failed = True
+            if failed:
+                raise _media_error()
+        return playback
+
+    def _audio(self, query):
+        try:
+            params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=1)
+            key = text({"key": params["key"][0]}, "key", 256)
+        except (KeyError, ValueError):
+            raise RequestError(400, "音频曲目键无效") from None
+        with closing(db.connect(self.server.home)) as conn:
+            track = self._catalog(conn).get(key)
+        if not track or not track["playable"]:
+            raise RequestError(404, "找不到可播放的曲目")
+        ranges = self.headers.get_all("Range", [])
+        match = _BYTE_RANGE.fullmatch(ranges[0]) if len(ranges) == 1 else None
+        if ranges and not _valid_range(match):
+            self._unsatisfied()
+            return
+
+        try:
+            response = self.server.client.stream(track["nav_id"], range_header=ranges[0] if ranges else None)
+        except HTTPError as exc:
+            if exc.code == 416 and match:
+                with closing(exc):
+                    self._unsatisfied(exc.headers.get("Content-Range"))
+                return
+            exc.close()
+            raise _media_error() from None
+        except Exception:
+            raise _media_error() from None
+
+        with closing(response):
+            if response.status == 416 and match:
+                self._unsatisfied(response.headers.get("Content-Range"))
+                return
+            try:
+                headers, remaining = _audio_headers(response, match)
+                if self.command == "HEAD":
+                    self._start(response.status, headers)
+                    return
+                chunk = _audio_chunk(response, remaining)
+                if not chunk and remaining:
+                    raise ValueError
+            except Exception:
+                raise _media_error() from None
+            self._start(response.status, headers)
+            while chunk:
+                self.wfile.write(chunk)
+                if remaining is not None:
+                    remaining -= len(chunk)
+                chunk = _audio_chunk(response, remaining)
+
+    def _unsatisfied(self, content_range=None):
+        headers = {"Accept-Ranges": "bytes"}
+        if content_range and _UNSATISFIED_RANGE.fullmatch(content_range):
+            headers["Content-Range"] = content_range
+        self._json({"error": "音频范围无效或超出文件"}, 416, **headers)
+
+
+def _valid_range(match):
+    if not match:
+        return False
+    start, end = match.groups()
+    if not start:
+        return bool(end and int(end) > 0)
+    return not end or int(start) <= int(end)
+
+
+def _audio_headers(response, match):
+    content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    if not re.fullmatch(r"audio/[a-z0-9.+_-]+|application/(?:octet-stream|ogg)", content_type):
+        raise ValueError
+    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+        raise ValueError
+    length = response.headers.get("Content-Length")
+    remaining = None
+    if length is not None:
+        if not re.fullmatch(r"[0-9]{1,18}", length):
+            raise ValueError
+        remaining = int(length)
+    headers = {"Content-Type": content_type, "Accept-Ranges": "bytes"}
+    if match:
+        raw_range = response.headers.get("Content-Range", "")
+        content_range = _CONTENT_RANGE.fullmatch(raw_range)
+        if response.status != 206 or not content_range:
+            raise ValueError
+        start, end, total = map(int, content_range.groups())
+        first, last = match.groups()
+        expected_start = int(first) if first else max(0, total - int(last))
+        expected_end = min(int(last), total - 1) if first and last else total - 1
+        if not 0 <= start <= end < total or (start, end) != (expected_start, expected_end):
+            raise ValueError
+        if remaining is not None and remaining != end - start + 1:
+            raise ValueError
+        remaining = end - start + 1
+        headers["Content-Range"] = raw_range
+    elif response.status != 200:
+        raise ValueError
+    if remaining is not None:
+        headers["Content-Length"] = str(remaining)
+    return headers, remaining
+
+
+def _audio_chunk(response, remaining):
+    size = 64 * 1024
+    return response.read(size if remaining is None else min(remaining, size))
+
+
+def _serve(args, conn):
+    if not 1 <= args.port <= 65535:
+        raise ValueError("接力端口无效")
+    try:
+        with RelayServer(args.home, args.port) as server:
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+    except OSError:
+        raise ValueError("无法启动本地接力服务") from None
+    return {"ok": True}
+
+
+def register(subparsers):
+    group = subparsers.add_parser("relay", help="浏览器播放接力")
+    serve = group.add_subparsers(required=True).add_parser("serve", help="运行本地接力服务")
+    serve.add_argument("--port", type=int, default=4534, help="本地端口")
+    serve.set_defaults(handler=_serve, renderer=lambda result: "接力服务已停止")

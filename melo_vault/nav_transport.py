@@ -230,6 +230,8 @@ class Client:
             headers["Range"] = range_header
         connection, response = self._open("stream", {"id": id, "format": "raw"}, headers)
         try:
+            if range_header and response.status == 416:
+                return AudioResponse(connection, response)
             content_type = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
             if response.status != (206 if range_header else 200):
                 raise NavidromeError("Navidrome 未返回请求的音频范围")

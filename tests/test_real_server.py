@@ -99,7 +99,8 @@ def disposable_server(binary, root):
             until = time.monotonic() + 25
             while time.monotonic() < until:
                 items = query("search3", query="")["searchResult3"].get("song", [])
-                if len(items) == 3:
+                scan = query("getScanStatus")["scanStatus"]
+                if len(items) == 3 and not scan["scanning"] and scan["count"] == len(items):
                     break
                 time.sleep(0.2)
             else:
@@ -180,6 +181,9 @@ class LiveCatalogTest(unittest.TestCase):
         with client.stream(first, range_header="bytes=1200-1699") as res:
             self.assertEqual(res.status, 206)
             self.assertEqual(res.read(), (self.home / "music" / "1.flac").read_bytes()[1200:1700])
+        with client.stream(first, range_header="bytes=9999999999-") as res:
+            self.assertEqual(res.status, 416)
+            self.assertEqual(res.headers["Content-Range"], f"bytes */{(self.home / 'music/1.flac').stat().st_size}")
         navidrome.save_queue(client, [first, second, first], 2, 3210)
         saved = self.read("getPlayQueueByIndex")["playQueueByIndex"]
         self.assertEqual([s["id"] for s in saved["entry"]], [first, second, first])

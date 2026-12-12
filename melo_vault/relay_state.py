@@ -1,0 +1,198 @@
+"""Durable playback positions, ownership and Navidrome playback occurrences."""
+
+import json
+from dataclasses import dataclass, field
+
+from . import db
+
+_MAX_INTEGER = 2**53 - 1
+_MAX_QUEUE = 500
+
+
+class RequestError(ValueError):
+    def __init__(self, status, message, **fields):
+        super().__init__(message)
+        self.status = status
+        self.payload = {"error": message, **fields}
+
+
+def text(body, key, maximum, *, default=None, empty=False):
+    value = body.get(key, default)
+    if (
+        not isinstance(value, str)
+        or len(value) > maximum
+        or (not empty and not value.strip())
+        or any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+    ):
+        raise RequestError(400, "请求文字字段无效")
+    return value
+
+
+def integer(body, key, minimum=0, maximum=_MAX_INTEGER, *, default=None):
+    value = body.get(key, default)
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise RequestError(400, "请求数字字段无效")
+    return value
+
+
+def boolean(body, key, *, default=None):
+    value = body.get(key, default)
+    if type(value) is not bool:
+        raise RequestError(400, "请求布尔字段无效")
+    return value
+
+
+@dataclass
+class Playback:
+    epoch: int = 0
+    owner: str = ""
+    label: str = ""
+    index: int = 0
+    position_ms: int = 0
+    playing: bool = False
+    items: list[dict] = field(default_factory=list)
+    repeat: str = "off"
+    shuffle: bool = False
+    seq: int = 0
+    reported_id: str = ""
+    reported_playing: bool = False
+
+    def public(self):
+        return {
+            "epoch": self.epoch, "owner": self.owner, "label": self.label,
+            "index": self.index, "position_ms": self.position_ms, "playing": self.playing,
+            "items": self.items, "repeat": self.repeat, "shuffle": self.shuffle,
+        }
+
+
+def initialize(conn):
+    with db.transaction(conn):
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS relay_playback (
+                account TEXT PRIMARY KEY,
+                data TEXT NOT NULL
+            )
+        """)
+
+
+def read(conn, account):
+    row = conn.execute("SELECT data FROM relay_playback WHERE account = ?", (account,)).fetchone()
+    return Playback(**json.loads(row["data"])) if row else Playback()
+
+
+@dataclass(frozen=True)
+class Transport:
+    action: str
+    device: str
+    label: str
+    epoch: int
+    keys: tuple[str, ...] = ()
+    index: int = 0
+    position_ms: int = 0
+    playing: bool = False
+    repeat: str = "off"
+    shuffle: bool = False
+    seq: int = 0
+
+    @classmethod
+    def parse(cls, body):
+        action = text(body, "action", 16)
+        if action not in ("load", "claim", "update"):
+            raise RequestError(400, "播放操作无效")
+        common = (
+            action, text(body, "device", 128), text(body, "label", 80, empty=True),
+            integer(body, "epoch"),
+        )
+        if action == "claim":
+            return cls(*common)
+        keys = ()
+        seq = 0
+        if action == "load":
+            raw_keys = body.get("keys")
+            if not isinstance(raw_keys, list) or not 1 <= len(raw_keys) <= _MAX_QUEUE:
+                raise RequestError(400, "播放队列为空或过长")
+            keys = tuple(text({"key": key}, "key", 256) for key in raw_keys)
+        else:
+            seq = integer(body, "seq", 1)
+        repeat = text(body, "repeat", 3)
+        if repeat not in ("off", "one", "all"):
+            raise RequestError(400, "循环方式无效")
+        return cls(
+            *common, keys, integer(body, "index"), integer(body, "position_ms"),
+            boolean(body, "playing"), repeat, boolean(body, "shuffle"), seq,
+        )
+
+
+def _playable(lookup, key):
+    track = lookup(key)
+    if not track or not track["playable"]:
+        raise RequestError(422, "队列包含无法播放的曲目")
+    return track
+
+
+def _apply(playback, request, lookup):
+    if request.epoch != playback.epoch or (
+        request.action == "update"
+        and (request.device != playback.owner or request.seq <= playback.seq)
+    ):
+        raise RequestError(409, "播放已转移", state=playback.public())
+
+    if request.action == "claim":
+        if not playback.items:
+            raise RequestError(422, "当前没有可接力的队列")
+        _playable(lookup, playback.items[playback.index]["key"])
+        playback.epoch += 1
+        playback.owner, playback.label = request.device, request.label
+        playback.seq, playback.playing = 0, True
+        return []
+
+    items = playback.items
+    if request.action == "load":
+        items = [_playable(lookup, key) for key in request.keys]
+    if request.index >= len(items):
+        raise RequestError(422, "播放位置超出队列")
+
+    events = []
+    previous_position = playback.position_ms
+    changed = request.action == "load" or request.index != playback.index
+    if changed and playback.reported_id:
+        events.append((playback.reported_id, "stopped", previous_position))
+        playback.reported_id = ""
+        playback.reported_playing = False
+
+    playback.items = items
+    playback.index, playback.position_ms = request.index, request.position_ms
+    playback.playing, playback.repeat, playback.shuffle = request.playing, request.repeat, request.shuffle
+    playback.label = request.label
+
+    if request.action == "load":
+        playback.epoch += 1
+        playback.owner, playback.seq = request.device, 0
+        return events
+
+    playback.seq = request.seq
+    if request.playing:
+        track = _playable(lookup, items[request.index]["key"])
+        nav_id = track["nav_id"]
+        if playback.reported_id and playback.reported_id != nav_id:
+            events.append((playback.reported_id, "stopped", previous_position))
+            playback.reported_id = ""
+        if not playback.reported_id:
+            events.append((nav_id, "starting", request.position_ms))
+        playback.reported_id, playback.reported_playing = nav_id, True
+        events.append((nav_id, "playing", request.position_ms))
+    elif playback.reported_playing:
+        events.append((playback.reported_id, "paused", request.position_ms))
+        playback.reported_playing = False
+    return events
+
+
+def apply(conn, account, request, lookup):
+    with db.transaction(conn):
+        playback = read(conn, account)
+        events = _apply(playback, request, lookup)
+        conn.execute("""
+            INSERT INTO relay_playback (account, data) VALUES (?, ?)
+            ON CONFLICT(account) DO UPDATE SET data=excluded.data
+        """, (account, json.dumps(vars(playback), ensure_ascii=False, allow_nan=False)))
+    return playback.public(), events
