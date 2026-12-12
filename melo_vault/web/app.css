@@ -78,7 +78,7 @@ summary { display: list-item; padding: 12px 2px; min-height: 44px; }
 .gate p { margin-top: 12px; }
 .gate form label { margin: 26px 0 7px; display: block; font-size: .875rem; font-weight: 600; }
 .gate input { display: block; width: 100%; margin-bottom: 12px; }
-.gate input, .mix-form input, .saved-form select { background: var(--white); border: 1px solid #bac7da; border-radius: 9px; padding: 9px 12px; color: var(--ink); }
+.gate input, .mix-form input, .saved-form select, .save-form input { background: var(--white); border: 1px solid #bac7da; border-radius: 9px; padding: 9px 12px; color: var(--ink); }
 .mix-form { display: flex; margin-top: 18px; gap: 8px; }
 .mix-form input { min-width: 0; flex: 1; }
 .library-actions, .saved-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -89,8 +89,13 @@ summary { display: list-item; padding: 12px 2px; min-height: 44px; }
 .notice { margin-bottom: 10px; }
 .warnings { padding-inline-start: 30px; }
 .list-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.list-title { min-width: 0; overflow-wrap: anywhere; }
 .list-head h3 { font-size: 1.15rem; line-height: 1.3; }
 .list-title p { margin-top: 4px; }
+.rule-actions, .save-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.rule-actions:has(> :not([hidden])) { margin: 8px 0; }
+.save-form input { width: min(12rem, 100%); min-width: 0; }
+#save-status { overflow-wrap: anywhere; }
 #play-all { display: inline-flex; gap: 3px; align-items: center; color: var(--indigo); }
 .results { list-style: none; margin: 0; padding: 0; counter-reset: song; }
 .result { counter-increment: song; border-bottom: 1px solid var(--line); }

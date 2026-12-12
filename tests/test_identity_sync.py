@@ -84,6 +84,97 @@ class RecordingIdentitySyncTest(unittest.TestCase):
         mix = mixes.generate(self.conn, {"keys": ["qq:mid-a"], "playable_only": True})
         self.assertIn("手工喜欢", mix["items"][0]["reasons"])
 
+    def test_artist_only_conflict_quarantines_confirmed_match(self):
+        self.assert_confirmed_recording_quarantined({"artist": "Different artist"})
+
+    def test_title_only_conflict_quarantines_confirmed_match(self):
+        self.assert_confirmed_recording_quarantined({"title": "Entirely different song"})
+
+    def assert_confirmed_recording_quarantined(self, change):
+        self.import_qq()
+        original = self.original | {"title": "同一首歌（现场）"}
+        self.client.songs["a"] = original
+        self.sync()
+        key = self.key_for("a")
+        catalog.set_match(self.conn, "confirm", "mid-a", key)
+        before = self.track()
+        self.client.songs["a"] = original | change
+        result = self.sync()
+        after = self.track()
+        self.assertTrue(after["missing"])
+        self.assertEqual(after["versions"], before["versions"])
+        self.assertEqual(after["match"]["status"], "confirm")
+        self.assertEqual(result["available"], len(self.client.songs) - 1)
+        self.assertEqual(result["marked_missing"], 1)
+        with self.assertRaises(navidrome.NavidromeError):
+            navidrome.publish(self.conn, self.client, "Changed", ["qq:mid-a"], apply=True)
+        self.assertEqual(self.client.writes, [])
+
+    def test_full_census_restores_exact_historical_id(self):
+        self.import_qq()
+        self.sync()
+        key = self.track()["nav_key"]
+        self.client.songs["d"] = self.client.songs.pop("a") | {"id": "d"}
+        self.sync()
+        self.assertEqual((self.track()["nav_key"], self.track()["nav_id"]), (key, "d"))
+        self.client.songs["a"] = self.client.songs.pop("d") | {"id": "a"}
+        catalog.sync_tracks(self.conn, self.client.server_key, [self.client.songs["a"]])
+        self.assertEqual(self.track()["nav_id"], "d")
+        for _ in range(2):
+            result = self.sync()
+            playable = [row for row in catalog.tracks(self.conn) if not row["missing"]]
+            self.assertEqual(result["available"], len(playable))
+            self.assertEqual(result["marked_missing"], 0)
+            self.assertEqual((self.track()["nav_key"], self.track()["nav_id"]), (key, "a"))
+
+    def test_full_census_refuses_an_ambiguous_historical_return(self):
+        self.import_qq()
+        self.sync()
+        key = self.track()["nav_key"]
+        self.client.songs["d"] = self.client.songs.pop("a") | {"id": "d"}
+        self.sync()
+        del self.client.songs["d"]
+        self.client.songs["a"] = self.original
+        self.client.songs["copy"] = self.original | {"id": "copy"}
+        result = self.sync()
+        self.assertTrue(self.track()["missing"])
+        self.assertEqual(self.track()["nav_key"], key)
+        self.assertEqual(result["available"], 3)
+        self.assertEqual(result["marked_missing"], 1)
+        self.assertNotIn("a", {row["nav_id"] for row in catalog.tracks(self.conn)})
+
+    def test_recycled_id_stays_quarantined_after_returning_with_exact_metadata(self):
+        self.import_qq()
+        self.sync()
+        key = self.track()["nav_key"]
+        self.client.songs["a"] = self.original | {"artist": "Different artist"}
+        self.sync()
+        self.client.songs["d"] = self.original | {"id": "d"}
+        self.sync()
+        self.assertEqual(self.track()["nav_id"], "d")
+        del self.client.songs["d"]
+        self.client.songs["a"] = self.original
+        result = self.sync()
+        self.assertTrue(self.track()["missing"])
+        self.assertEqual(self.track()["nav_key"], key)
+        self.assertEqual(result["available"], 2)
+
+    def test_metadata_corrections_preserve_confirmed_match_and_playback(self):
+        self.import_qq()
+        self.client.songs["a"] = song("a", title="Nighfall Song", artist="Exmaple Artist", album="Album")
+        self.sync()
+        key = self.key_for("a")
+        catalog.set_match(self.conn, "confirm", "mid-a", key)
+        for fixed in (
+            {"title": " NIGHTFALL   SONG ", "artist": "Example Artist"},
+            {"title": "nightfall song", "artist": " example  artist "},
+        ):
+            self.client.songs["a"].update(fixed)
+            self.sync()
+            self.assertEqual((self.track()["nav_key"], self.track()["nav_id"]), (key, "a"))
+            preview = navidrome.publish(self.conn, self.client, "Mixed", ["qq:mid-a"])
+            self.assertEqual(preview["ids"], ["a"])
+
     def test_full_census_rebinds_exact_replacement_in_saved_refresh(self):
         self.import_qq()
         self.sync()
@@ -100,6 +191,24 @@ class RecordingIdentitySyncTest(unittest.TestCase):
         self.assertEqual(refreshed["playable_count"], 2)
         self.assertEqual(refreshed["publication"]["state"], "verified")
         self.assertCountEqual(self.client.writes[-1][1]["songId"], ["new", "b"])
+
+        playlist_id = refreshed["publication"]["playlist_id"]
+        playlist = self.client.playlists[playlist_id]
+        original_entries = playlist["entry"]
+        playlist["entry"] = [
+            entry | {"artist": "Wrong artist"} if entry["id"] == "new" else entry
+            for entry in original_entries
+        ]
+        self.client.songs["a"] = self.client.songs.pop("new") | {"id": "a"}
+        blocked = self.refresh(name)
+        self.assertEqual(self.track()["nav_id"], "a")
+        self.assertEqual(blocked["publication"]["state"], "failed")
+        self.assertEqual(len(self.client.writes), 2)
+        playlist["entry"] = original_entries
+        recovered = self.refresh(name)
+        self.assertEqual(recovered["publication"]["state"], "verified")
+        self.assertEqual(recovered["publication"]["playlist_id"], playlist_id)
+        self.assertCountEqual(self.client.writes[-1][1]["songId"], ["a", "b"])
 
     def test_ambiguous_replacement_cannot_shorten_a_saved_playlist(self):
         self.import_qq()

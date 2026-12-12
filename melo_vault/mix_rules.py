@@ -25,6 +25,7 @@ _SCENE_TAGS = {
     "happy": {"轻快", "快乐", "happy"},
     "night_drive": {"夜行", "深夜开车", "夜间公路", "night drive"},
 }
+_SINGING_LABELS = {"可跟唱", "可唱", "我能唱", "适合唱歌"}
 _FEATURE_TAGS = {
     "less_vocals": (_LESS_VOCALS, _VOCALS),
     "energizing": (_ENERGIZING, _STEADY),
@@ -40,7 +41,7 @@ def historical_hint(names, words):
                 if re.search(rf"\b{re.escape(word)}\b", normalized):
                     return name
             elif any(
-                not normalized[:match.start()].endswith(("非", "无", "不要", "不是", "并非", "不含"))
+                not normalized[:match.start()].endswith(("非", "无", "不要", "不是", "并非", "不含", "不适合"))
                 for match in re.finditer(re.escape(word), normalized)
             ):
                 return name
@@ -49,6 +50,12 @@ def historical_hint(names, words):
 
 def scene_hint(scene, tags, genres, names):
     words = set(SCENES.get(scene, (scene,))) | {scene}
+    if scene == "singing":
+        related = words | _SINGING_LABELS
+        if tags & related:
+            return 3.0, "手工跟唱标签"
+        source = historical_hint(names, related)
+        return (2.4, f"QQ 歌单名称线索 · {source}") if source else (0.0, "")
     if words & tags:
         return 3.0, "手工场景标注"
     related = words | _SCENE_TAGS.get(scene, set())

@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 import melo_vault
-from melo_vault import catalog, db, relay
+from melo_vault import catalog, db, mixes, relay
 from tests.test_catalog import snapshot, song
 
 _PASSWORD = "listener-fixture"
@@ -29,6 +29,8 @@ class Upstream:
     username = "listener"
     fail = False
     bad_range = False
+    audio = _BYTES
+    content_type = "audio/flac"
 
     def __init__(self):
         self.calls = []
@@ -45,19 +47,20 @@ class Upstream:
         self.streams.append((nav_id, range_header))
         if self.fail:
             raise OSError(f"upstream: {_BACKEND_PASSWORD}")
-        headers = {"Content-Type": "audio/flac"}
+        headers = {"Content-Type": self.content_type}
+        size = len(self.audio)
         if range_header:
             first, last = range_header.removeprefix("bytes=").split("-")
-            start = int(first) if first else max(0, len(_BYTES) - int(last))
-            end = min(int(last), len(_BYTES) - 1) if first and last else len(_BYTES) - 1
-            if start >= len(_BYTES):
-                raise HTTPError("", 416, "", {"Content-Range": "bytes */10"}, io.BytesIO())
-            data = _BYTES[start:end + 1]
-            headers["Content-Range"] = f"bytes {start}-{end}/{len(_BYTES)}"
+            start = int(first) if first else max(0, size - int(last))
+            end = min(int(last), size - 1) if first and last else size - 1
+            if start >= size:
+                raise HTTPError("", 416, "", {"Content-Range": f"bytes */{size}"}, io.BytesIO())
+            data = self.audio[start:end + 1]
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
             if self.bad_range:
                 headers["Content-Range"] = "bytes 1-3/10"
         else:
-            data = _BYTES
+            data = self.audio
         headers["Content-Length"] = str(len(data))
         response = io.BytesIO(data)
         response.status = 206 if range_header else 200
@@ -92,11 +95,12 @@ class RelayTest(unittest.TestCase):
                 sync=lambda conn, client: self._sync(client),
             ),
             "listening": SimpleNamespace(
+                catch_up=lambda conn, home, client: None,
                 ingest=lambda conn, home, server_key, username: self.ingests.append((home, server_key, username)),
             ),
             "mixes": SimpleNamespace(
                 names=lambda conn: ["夜间"],
-                parse=lambda conn, text: {"scene": text},
+                parse=lambda conn, text, *, tracks: {"scene": text},
                 load=lambda conn, name: {"scene": name},
                 generate=self._generate,
                 feedback=_feedback,
@@ -126,14 +130,14 @@ class RelayTest(unittest.TestCase):
             raise ValueError(_BACKEND_PASSWORD)
         self.syncs.append(client.username)
 
-    def _generate(self, conn, spec):
+    def _generate(self, conn, spec, *, tracks):
         self.specs.append(spec)
         return {
             "spec": spec,
             "warnings": ["缺少音源"],
             "items": [
                 track | {"playable": True, "reasons": ["偏好匹配"]}
-                for track in catalog.tracks(conn)
+                for track in tracks
             ],
         }
 
@@ -302,6 +306,58 @@ class RelayTest(unittest.TestCase):
             ("audio-b", "stopped", 20000), ("audio-b", "starting", 0), ("audio-b", "playing", 0),
         ])
 
+    def test_exact_recording_rebind_keeps_queue_and_playback_occurrence(self):
+        token = self.login()
+        a, b = self.keys["audio-a"], self.keys["audio-b"]
+        original = [
+            {"id": "audio-a", "title": "公开曲目 A", "artists": ["甲"], "album": "甲的专辑"},
+            {"id": "audio-b", "title": "公开曲目 B", "artists": ["乙"], "album": "乙的专辑"},
+        ]
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, self.upstream.server_key, original)
+            catalog.set_match(conn, "confirm", "only-qq", a)
+        keys = ["qq:only-qq", b, a]
+        self.assertEqual(self.transport(token, "load", keys=keys)[0], 200)
+        self.assertEqual(self.transport(token, "update", epoch=1, position_ms=500)[0], 200)
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, self.upstream.server_key, [
+                row | {"id": row["id"] + "-new"} for row in original
+            ], complete=True)
+
+        stale_audio = "/api/audio?" + urlencode({"key": keys[0], "nav_id": "audio-a"})
+        self.assertEqual(self.request("GET", stale_audio, token=token)[0], 200)
+        self.assertEqual(self.upstream.streams[-1][0], "audio-a-new")
+        status, _, state = self.transport(token, "claim", device="tablet", epoch=1)
+        self.assertEqual((status, state["epoch"], state["position_ms"]), (200, 2, 500))
+        self.assertEqual([item["key"] for item in state["items"]], keys)
+        self.assertEqual([item["nav_id"] for item in state["items"]], ["audio-a-new", "audio-b-new", "audio-a-new"])
+        self.assertEqual(self.transport(token, "update", epoch=1, seq=2, position_ms=300)[0], 409)
+        self.assertEqual(self.transport(token, "update", device="tablet", epoch=2, position_ms=700)[0], 200)
+        self.assertEqual(self.transport(token, "update", device="tablet", epoch=2, seq=2, index=1)[0], 200)
+        self.assertEqual(
+            [(params["mediaId"], params["state"]) for _, params in self.upstream.calls],
+            [("audio-a", "starting"), ("audio-a", "playing"), ("audio-a-new", "playing"),
+             ("audio-a-new", "stopped"), ("audio-b-new", "starting"), ("audio-b-new", "playing")],
+        )
+
+    def test_recycled_id_does_not_authorize_audio_or_claim(self):
+        token = self.login()
+        old = {"id": "audio-a", "title": "公开曲目 A", "artists": ["甲"], "album": "甲的专辑"}
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, self.upstream.server_key, [old])
+            catalog.set_match(conn, "confirm", "only-qq", self.keys["audio-a"])
+        self.assertEqual(self.transport(token, "load", keys=["qq:only-qq"])[0], 200)
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, self.upstream.server_key, [
+                old | {"title": "另一录音", "artists": ["乙"]},
+                old | {"id": "audio-a-new"},
+            ], complete=True)
+            history = conn.execute("SELECT recycled FROM nav_id_history WHERE nav_id = 'audio-a'").fetchone()
+            self.assertEqual(history["recycled"], 1)
+        stale_audio = "/api/audio?" + urlencode({"key": "qq:only-qq", "nav_id": "audio-a"})
+        self.assertEqual(self.request("GET", stale_audio, token=token)[0], 404)
+        self.assertEqual(self.transport(token, "claim", epoch=1)[0], 422)
+
     def test_unauthorized_host_origin_logout_and_login_rate(self):
         for method, path in (("GET", "/api/home"), ("GET", "/api/state"), ("HEAD", self.audio_path("audio-a"))):
             self.assertEqual(self.request(method, path)[0], 401)
@@ -381,6 +437,24 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/sync", token=token, data={})[2], home)
         self.assertEqual(self.syncs, ["listener"])
         self.assertEqual(self.ingests, [(self.home, "own-server", "listener")])
+
+    def test_playable_limit_and_years_apply_to_the_signed_in_library(self):
+        token = self.login()
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, "other-server", [
+                {"id": "foreign-id", "title": "另一账号的曲目", "starred": True, "year": 2000},
+            ])
+            mixes.feedback(conn, self.keys["foreign-id"], "like")
+        with patch.object(melo_vault, "mixes", mixes):
+            status, _, result = self.request(
+                "POST", "/api/mix", token=token, data={"spec": {"limit": 1}, "playable_only": True},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(result["playable_count"], 1)
+            self.assertIn(result["items"][0]["nav_id"], {"audio-a", "audio-b"})
+            status, _, result = self.request("POST", "/api/mix", token=token, data={"text": "2000 年前后的歌"})
+            self.assertEqual(status, 422)
+            self.assertIn("缺少可靠的发行年份", result["error"])
 
     def test_page_limit_does_not_expand_a_small_request_or_saved_rule(self):
         token = self.login()
@@ -507,10 +581,12 @@ class RelayTest(unittest.TestCase):
         winner = next(body for status, _, body in responses if status == 200)
         self.assertEqual(next(body["state"] for status, _, body in responses if status == 409), winner)
         self.upstream.fail = True
-        status, _, error = self.transport(token, "update", device=winner["owner"], epoch=2, position_ms=400)
-        self.assertEqual(status, 502)
-        self.assertNotIn(_BACKEND_PASSWORD, str(error))
-        self.assertEqual(self.request("GET", "/api/state", token=token)[2]["position_ms"], 400)
+        status, _, saved = self.transport(token, "update", device=winner["owner"], epoch=2, position_ms=400)
+        self.assertEqual(status, 200)
+        self.assertTrue(saved.pop("reporting_warning"))
+        self.assertNotIn(_BACKEND_PASSWORD, str(saved))
+        self.assertEqual(saved["position_ms"], 400)
+        self.assertEqual(self.request("GET", "/api/state", token=token)[2], saved)
         self.assertEqual(self.transport(token, "update", device=winner["owner"], epoch=2)[0], 409)
 
     def test_rejects_invalid_mutations_and_serves_only_known_assets(self):

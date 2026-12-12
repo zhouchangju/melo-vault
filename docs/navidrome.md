@@ -35,21 +35,21 @@ The queue index starts at zero. For A, B, A, index 2 selects the second occurren
 
 The scanner count and last scan time must remain stable while two paginated `search3` passes return the same ordered IDs. A premature empty page, repeated ID, scan error, or count mismatch leaves the catalog intact. After both passes agree, the connector saves the second pass and marks formerly available IDs absent from that pass as missing. Navidrome reports a server-wide scanner count. A restricted account whose visible library has a smaller count cannot complete a census.
 
-Publish accepts the catalog's QQ and Navidrome keys. It retains the first occurrence of a playable backend ID or confirmed MusicBrainz recording ID. Unmatched QQ candidates and missing tracks appear in the skipped roster. An empty playable roster, a different account or endpoint, a changed scanner snapshot, or a failed `getSong` preflight stops publication.
+Publish accepts the catalog's QQ and Navidrome keys. It retains the first occurrence of a playable backend ID or confirmed MusicBrainz recording ID. Unmatched QQ candidates and missing tracks appear in the skipped roster. An empty playable roster, a different account or endpoint, a changed scanner snapshot, or a failed `getSong` preflight stops publication. Preflight checks the normalized title, artists, and album against the catalog's Navidrome version. A manual QQ link can retain different QQ display metadata.
 
-Apply creates a private playlist on the first write and uses the stored ID for subsequent replacements. The connector checks the owner, name, privacy, editability, and exact order before replacing and after writing. Same-name playlists visible to the account cause a conflict, even if they belong to another user. The local lock serializes writes from the same catalog. The server API has no conditional replacement, so an external change during the write can race the preflight check.
+Apply creates a private playlist on the first write and uses the stored ID for subsequent replacements. Before replacing and after writing, the connector checks the owner, name, privacy, editability, exact order, and recording metadata. Same-name playlists visible to the account cause a conflict, even if they belong to another user. The local lock serializes writes from the same catalog. The server API has no conditional replacement, so an external change during the write can race the preflight check.
 
-Apply stops if a previously published recording is still unavailable in the catalog. This protects a saved rule with `playable_only` when its new selection omits the unavailable recording. A unique [exact recording match](catalog.md#python-reference) under a fresh ID can restore the original catalog key. If several files match, inspect `match report` and confirm the intended version. Use `match unlink` first if the QQ track still has a link to the missing version. Publish under a new name if the previous playlist still has a protected missing recording.
+Apply stops if a previously published recording is still unavailable in the catalog. This protects a saved rule with `playable_only` when its new selection omits the unavailable recording. A unique exact match under another ID can restore the original catalog key. To replace a verified playlist after that move, Melo Vault checks that the old playlist still lists the same recordings in order and that the replacement ID resolves to the same Navidrome version. Recycled IDs block replacement. If several files match, inspect `match report` and confirm the intended version. Use `match unlink` first if the QQ track still has a link to the missing version. Publish under a new name if the previous playlist still has a protected missing recording. See [recording identity in the catalog](catalog.md#python-reference).
 
 ### Interrupted publication
 
 | Receipt state | Meaning |
 | --- | --- |
 | `pending` | The write intent was saved before the request finished. |
-| `verified` | The server's playlist ID and ordered roster matched during read-back. |
+| `verified` | The playlist ID, ordered roster, and recording metadata matched during read-back. |
 | `uncertain` | The write response or read-back could not be verified. |
 
-Run the same publish command with `--apply` to reconcile an interrupted write. If the receipt has an ID and the playlist still matches the intended order and metadata, Melo Vault records it as verified without another server write. If you pass a different roster during recovery, the command verifies the previous roster first and asks for a separate invocation to apply the new order.
+Run the same publish command with `--apply` to reconcile an interrupted write. Melo Vault verifies the playlist and checks that every receipt ID still resolves to the intended recording. A successful reconciliation saves the verified receipt without another server write. If you pass a different roster during recovery, the command verifies the previous roster first and asks for a separate invocation to apply the new order. A recording conflict leaves the receipt uncertain and creates no publication history.
 
 If the create response was lost before the ID was saved, the receipt cannot prove which playlist the server created. Inspect the server playlist and use a different name for a new publication. If the receipt has an ID and the playlist differs from the intended order, inspect the server playlist before proceeding. The connector leaves existing playlists and local receipts in place.
 
@@ -63,7 +63,7 @@ Import from `melo_vault.navidrome`. Apply requires the private, persistent conne
 | `Client.call(method, **params)` | The inner OpenSubsonic response object with a validated success status. Lists and tuples encode as repeated form parameters. |
 | `Client.stream(id, range_header=None)` | A raw audio response with `status`, `headers`, `read()`, and `close()`. Use it in a context manager. A range must be a single byte range. |
 | `status(client)` | `connected`, `server_key`, and any validated `version` and `serverVersion` fields. |
-| `sync(conn, client)` | `synced`, `auto_linked`, `available`, `marked_missing`, and `server_key`. The synced count includes new missing marks. |
+| `sync(conn, client)` | `synced`, `auto_linked`, `available`, `marked_missing`, and `server_key`. The synced count includes explicit missing marks. The available count reflects usable catalog recordings. The marked-missing count reflects recordings that became unavailable in this sync. |
 | `now_playing(client)` | `count` and `entries`. Entries contain the song ID and available display and playback fields. |
 | `publish(conn, client, name, keys, *, apply=False)` | `name`, `playlist_id`, `applied`, `state`, `changed`, `server_key`, `count`, `ids`, `items`, and `skipped_count` and `skipped`. After apply, `reconciled` indicates recovery verified a previous write. |
 | `get_queue(client)` | `ids`, `items`, `index`, `position_ms`, `count`, and `username`. An empty queue has a null index and position zero. |
@@ -72,4 +72,4 @@ Import from `melo_vault.navidrome`. Apply requires the private, persistent conne
 
 Published items contain `key`, `title`, `artists`, `album`, and `nav_id`. Skipped items have the same fields and a `reason` of `missing` or `duplicate`. Queue items contain `id` and any available `title`, `artist`, `album`, and `duration` fields. Queue and playlist previews omit server file paths.
 
-Run the connector tests with `python3.12 -m unittest tests.test_nav_connector -v`.
+Run the synthetic connector, recording identity, and publication checks with `python3.12 -m unittest tests.test_nav_connector tests.test_identity_sync tests.test_publication_integrity -v`.

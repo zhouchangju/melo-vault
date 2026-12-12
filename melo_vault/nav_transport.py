@@ -11,6 +11,7 @@ import stat
 from contextlib import contextmanager
 from hashlib import md5, sha256
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 
@@ -128,6 +129,40 @@ def _invalid_constant(_value):
     raise ValueError
 
 
+class Account(NamedTuple):
+    server_key: str
+    username: str
+
+
+def _server_key(identity, username):
+    value = json.dumps([identity, username_key(username)], ensure_ascii=False)
+    return "navidrome-" + sha256(value.encode("utf-8")).hexdigest()
+
+
+def _read_config(directory):
+    config = json.loads(
+        _read_private(directory, "navidrome.json", 16_384),
+        object_pairs_hook=_unique_object,
+    )
+    if (not isinstance(config, dict) or set(config) != {"url", "username", "password_file"}
+            or not all(clean_text(value) for value in config.values())):
+        raise NavidromeError("Navidrome 配置需要 url、username 和 password_file")
+    return config
+
+
+def configured_account(home: Path) -> Account | None:
+    """Resolve offline selection scope without opening the playback password."""
+    try:
+        with _directory(home) as directory:
+            config = _read_config(directory)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        raise NavidromeError("无法读取私有 Navidrome 配置") from None
+    identity = _endpoint(config["url"])[-1]
+    return Account(_server_key(identity, config["username"]), config["username"])
+
+
 class Client:
     """A Navidrome endpoint and signed-auth account."""
 
@@ -139,21 +174,13 @@ class Client:
         self.username = username
         self._password = password
         self._timeout = timeout
-        self.server_key = "navidrome-" + sha256(
-            json.dumps([identity, username_key(username)], ensure_ascii=False).encode("utf-8")
-        ).hexdigest()
+        self.server_key = _server_key(identity, username)
 
     @classmethod
     def from_home(cls, home: Path) -> "Client":
         try:
             with _directory(Path(home).expanduser()) as directory:
-                config = json.loads(
-                    _read_private(directory, "navidrome.json", 16_384),
-                    object_pairs_hook=_unique_object,
-                )
-                if (not isinstance(config, dict) or set(config) != {"url", "username", "password_file"}
-                        or not all(clean_text(value) for value in config.values())):
-                    raise NavidromeError("Navidrome 配置需要 url、username 和 password_file")
+                config = _read_config(directory)
                 parts = tuple(config["password_file"].split("/"))
                 if (len(parts) > 16 or "\\" in config["password_file"]
                         or any(part in ("", ".", "..") for part in parts)):

@@ -130,31 +130,41 @@ class Transport:
         )
 
 
-def _playable(lookup, key, *, nav_id=None):
-    track = lookup(key)
-    if not track or not track["playable"] or (nav_id is not None and track["nav_id"] != nav_id):
+def _playable(track):
+    if track is None:
         raise RequestError(422, "队列包含无法播放的曲目")
     return track
 
 
-def _apply(playback, request, lookup):
+def _apply(playback, request, make_lookup):
     if request.epoch != playback.epoch or (
         request.action in ("update", "reorder")
         and (request.device != playback.owner or request.seq <= playback.seq)
     ):
         raise RequestError(409, "播放已转移", state=playback.public())
 
+    lookup = make_lookup({item["nav_id"] for item in playback.items})
+    resolved = [lookup(item["key"], item["nav_id"]) for item in playback.items]
+    if playback.reported_id:
+        current = resolved[playback.index]
+        playback.reported_id = current["nav_id"] if current else ""
+        if not current:
+            playback.reported_playing = False
+    items = [
+        item | {"nav_id": track["nav_id"]} if track else item
+        for item, track in zip(playback.items, resolved)
+    ]
+
     if request.action == "claim":
         if not playback.items:
             raise RequestError(422, "当前没有可接力的队列")
-        item = playback.items[playback.index]
-        _playable(lookup, item["key"], nav_id=item["nav_id"])
+        _playable(resolved[playback.index])
+        playback.items = items
         playback.epoch += 1
         playback.owner, playback.label = request.device, request.label
         playback.seq, playback.playing = 0, True
         return []
 
-    items = playback.items
     if request.action == "reorder":
         keys = tuple(item["key"] for item in items)
         after_current = playback.index + 1
@@ -164,15 +174,14 @@ def _apply(playback, request, lookup):
             or Counter(request.keys[after_current:]) != Counter(keys[after_current:])
         ):
             raise RequestError(409, "重排必须保留当前曲目和队列内容", state=playback.public())
-        item = items[playback.index]
-        _playable(lookup, item["key"], nav_id=item["nav_id"])
+        _playable(resolved[playback.index])
         by_key = {item["key"]: item for item in items}
         playback.items = [by_key[key] for key in request.keys]
         playback.shuffle, playback.seq = request.shuffle, request.seq
         return []
 
     if request.action == "load":
-        items = [_playable(lookup, key) for key in request.keys]
+        items = [_playable(lookup(key)) for key in request.keys]
     if request.index >= len(items):
         raise RequestError(422, "播放位置超出队列")
     if request.ended and request.index != playback.index:
@@ -198,12 +207,7 @@ def _apply(playback, request, lookup):
 
     playback.seq = request.seq
     if request.playing:
-        item = items[request.index]
-        track = _playable(lookup, item["key"], nav_id=item["nav_id"])
-        nav_id = track["nav_id"]
-        if playback.reported_id and playback.reported_id != nav_id:
-            events.append((playback.reported_id, "stopped", previous_position))
-            playback.reported_id = ""
+        nav_id = _playable(resolved[request.index])["nav_id"]
         if not playback.reported_id:
             events.append((nav_id, "starting", request.position_ms))
         playback.reported_id, playback.reported_playing = nav_id, True
@@ -218,10 +222,10 @@ def _apply(playback, request, lookup):
     return events
 
 
-def apply(conn, account, request, lookup):
+def apply(conn, account, request, make_lookup):
     with db.transaction(conn):
         playback = read(conn, account)
-        events = _apply(playback, request, lookup)
+        events = _apply(playback, request, make_lookup)
         conn.execute("""
             INSERT INTO relay_playback (account, data) VALUES (?, ?)
             ON CONFLICT(account) DO UPDATE SET data=excluded.data

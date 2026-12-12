@@ -33,6 +33,12 @@ let proposal = { title: "可以播放", items: [], warnings: [], scene: "" };
 let view = "home";
 let catalogLoading = false;
 let selectionRequest = 0;
+let selectionPending = null;
+let savingMix = false;
+
+function updateSaveButton() {
+  byId("save-mix").disabled = savingMix || !!selectionPending;
+}
 
 byId("device-label").value = defaultLabel;
 byId("device-label").addEventListener("change", (event) => {
@@ -60,7 +66,7 @@ async function request(path, body, { keepalive = false, signIn = false } = {}) {
       signal: controller.signal,
       keepalive,
     });
-    const data = await result.json().catch(() => ({}));
+    const data = result.ok ? await result.json() : await result.json().catch(() => ({}));
     if (!result.ok) {
       if (result.status === 401 && !signIn && requestSession === session) {
         showLogin(signedIn ? "伴听会话已结束，请重新登录。" : "");
@@ -72,7 +78,7 @@ async function request(path, body, { keepalive = false, signIn = false } = {}) {
     return data;
   } catch (error) {
     if (error instanceof TypeError || error.name === "AbortError") {
-      throw new Error("暂时连不上伴听服务，请重试。");
+      throw Object.assign(new Error("暂时连不上伴听服务，请重试。"), { retryable: true });
     }
     throw error;
   } finally {
@@ -106,9 +112,13 @@ function showLogin(message = "") {
     proposal = { title: "可以播放", items: [], warnings: [], scene: "" };
     view = "home";
     ++selectionRequest;
+    selectionPending = null;
     catalogLoading = false;
     byId("request").value = "";
-    for (const id of ["library-status", "player-status", "connection-status"]) notice(id);
+    byId("mix-name").value = "";
+    savingMix = false;
+    updateSaveButton();
+    for (const id of ["library-status", "save-status", "player-status", "connection-status"]) notice(id);
     byId("queue-panel").open = false;
     fillSaved();
     renderResults();
@@ -224,6 +234,13 @@ function receiveHome(data) {
 
 function renderResults() {
   byId("result-title").textContent = proposal.title;
+  const mode = proposal.spec?.playable_only ? "仅从可播曲目选出" : "选出";
+  notice("result-count", view === "home" ? ""
+    : `${mode} ${proposal.items.length} 首 · 可播 ${proposal.playable_count} 首`);
+  const rerank = byId("rerank");
+  rerank.hidden = !(proposal.can_rerank || proposal.query?.originalSpec);
+  rerank.textContent = proposal.query?.originalSpec ? "查看原选歌结果" : "只从可播曲目重新选";
+  byId("save-form").hidden = !proposal.spec;
   byId("warnings").replaceChildren(...proposal.warnings.map((warning) => element("li", "", warning)));
   byId("warnings").hidden = proposal.warnings.length === 0;
   notice("empty", proposal.items.length ? ""
@@ -296,17 +313,24 @@ function feedbackDetails(item, scene) {
   const status = element("p", "feedback-status");
   status.setAttribute("role", "status");
   status.hidden = true;
-  const choices = {
-    like: "喜欢", fit: "适合这个场景", avoid: "不适合这个场景",
-    snooze: "暂时少听", reset: "清除偏好",
-  };
-  for (const [action, label] of Object.entries(choices)) {
-    if (!scene && (action === "fit" || action === "avoid")) continue;
+  const choices = [
+    ["like", "全局喜欢", ""],
+    ["dislike", "全局不喜欢", ""],
+    ["reset", "清除全局偏好", "", scene ? "reset-global" : "reset"],
+  ];
+  if (scene) choices.push(
+    ["fit", "适合这个场景", scene],
+    ["avoid", "不适合这个场景", scene],
+    ["reset", "清除当前场景偏好", scene],
+  );
+  const snoozeDays = 14;
+  choices.push(["snooze", `${scene ? "当前场景" : "全局"}暂时少听（${snoozeDays} 天）`, scene]);
+  for (const [action, label, scope, selector = action] of choices) {
     const control = button(label, async () => {
       for (const choice of actions.children) choice.disabled = true;
       try {
         await request("/api/feedback", {
-          key: item.key, action, scene, ...(action === "snooze" ? { days: 14 } : {}),
+          key: item.key, action, scene: scope, ...(action === "snooze" ? { days: snoozeDays } : {}),
         });
         status.textContent = action === "reset" ? "已清除偏好" : "已记录";
       } catch (error) {
@@ -316,31 +340,53 @@ function feedbackDetails(item, scene) {
         for (const choice of actions.children) choice.disabled = false;
       }
     });
-    control.dataset.action = action;
+    control.dataset.action = selector;
     actions.append(control);
   }
   details.append(actions, status);
   return details;
 }
 
-async function selectMix(body, title, nextView) {
+async function selectMix({ body, title, nextView, originalSpec }, successMessage = "") {
   const number = ++selectionRequest;
+  selectionPending = { body, title, nextView, originalSpec };
+  updateSaveButton();
   try {
     notice("library-status");
     const data = await request("/api/mix", body);
     if (number !== selectionRequest || !signedIn) return;
     view = nextView;
-    proposal = { title, items: data.items, warnings: data.warnings, scene: data.scene };
+    proposal = { title, ...data, query: {
+      body: data.spec ? { spec: data.spec } : body,
+      title, nextView, originalSpec,
+    } };
+    notice("save-status");
     renderResults();
+    notice("library-status", successMessage);
   } catch (error) {
     if (number === selectionRequest && signedIn) notice("library-status", error.message);
+  } finally {
+    if (number === selectionRequest) {
+      selectionPending = null;
+      updateSaveButton();
+    }
   }
 }
 
 byId("mix-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const phrase = byId("request").value.trim();
-  if (phrase) selectMix({ text: phrase }, "为你选的歌", "request");
+  if (!phrase) return;
+  if (phrase === "换一批" && proposal.spec) {
+    const seed = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      (value) => value.toString(16).padStart(2, "0")).join("");
+    selectMix({
+      body: { spec: { ...proposal.spec, mode: "random", seed } },
+      title: "为你选的歌", nextView: "request", originalSpec: proposal.query.originalSpec,
+    });
+    return;
+  }
+  selectMix({ body: { text: phrase }, title: "为你选的歌", nextView: "request" });
 });
 byId("saved").addEventListener("change", () => {
   byId("open-saved").disabled = !byId("saved").value;
@@ -348,10 +394,45 @@ byId("saved").addEventListener("change", () => {
 byId("saved-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const name = byId("saved").value;
-  if (name) selectMix({ name }, name, "saved");
+  if (name) selectMix({ body: { name }, title: name, nextView: "saved" });
 });
 byId("catalog").addEventListener("click", () => {
-  selectMix({ playable_only: true, limit: 100 }, "可以播放", "catalog");
+  selectMix({ body: { playable_only: true, limit: 100 }, title: "可以播放", nextView: "catalog" });
+});
+byId("rerank").addEventListener("click", () => {
+  const { title, nextView, originalSpec } = proposal.query;
+  const body = originalSpec ? { spec: originalSpec } : { spec: proposal.spec, playable_only: true };
+  selectMix({ body, title, nextView, originalSpec: originalSpec ? undefined : proposal.spec });
+});
+byId("save-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = byId("mix-name");
+  const name = input.value.trim();
+  const selected = proposal;
+  if (!name || !selected.spec || savingMix || selectionPending) return;
+  const currentSession = session;
+  savingMix = true;
+  updateSaveButton();
+  notice("save-status");
+  try {
+    const saved = await request("/api/mixes/save", { name, spec: selected.spec });
+    if (currentSession !== session) return;
+    home.mixes = saved.mixes;
+    fillSaved();
+    if (proposal === selected) {
+      byId("saved").value = saved.name;
+      byId("open-saved").disabled = false;
+      input.value = "";
+      notice("save-status", `已保存选歌规则「${saved.name}」`);
+    }
+  } catch (error) {
+    if (currentSession === session && proposal === selected) notice("save-status", error.message);
+  } finally {
+    if (currentSession === session) {
+      savingMix = false;
+      updateSaveButton();
+    }
+  }
 });
 byId("sync").addEventListener("click", async () => {
   if (catalogLoading) return;
@@ -363,13 +444,9 @@ byId("sync").addEventListener("click", async () => {
     const data = await request("/api/sync", {});
     if (currentSession !== session) return;
     receiveHome(data);
-    if (view === "catalog") {
-      await selectMix({ playable_only: true, limit: 100 }, "可以播放", "catalog");
-    } else if (view !== "home") {
-      notice("library-status", "曲库已同步。重新选歌可查看最新音源。");
-      return;
-    }
-    if (!byId("library-status").textContent || view === "home") notice("library-status", "曲库已同步。");
+    const current = selectionPending || proposal.query;
+    if (current) await selectMix(current, "曲库已同步，选歌结果已更新。");
+    else notice("library-status", "曲库已同步。");
   } catch (error) {
     if (currentSession === session) notice("library-status", error.message);
   } finally {
@@ -514,6 +591,7 @@ function useSnapshot(snapshot, source) {
   }
   if (changedOwner) {
     seq = 0;
+    reportPending = null;
     if (source !== "grant") {
       const lost = owns();
       if (lost) {
@@ -537,6 +615,7 @@ async function poll() {
     if (currentSession === session) {
       useSnapshot(snapshot, "poll");
       notice("connection-status");
+      flushReport();
     }
   } catch (error) {
     if (currentSession === session && signedIn) notice("connection-status", error.message);
@@ -552,10 +631,15 @@ function serialize(operation) {
   return work;
 }
 
-function transport(action, epoch, fields, options) {
-  return request("/api/transport", {
+async function transport(action, epoch, fields, options) {
+  const currentSession = session;
+  const snapshot = await request("/api/transport", {
     action, device, label: byId("device-label").value.trim() || defaultLabel, epoch, ...fields,
   }, options);
+  if (snapshot.reporting_warning && currentSession === session && state.epoch === epoch) {
+    notice("player-status", snapshot.reporting_warning);
+  }
+  return snapshot;
 }
 
 function handleTransportError(error) {
@@ -577,27 +661,40 @@ function playbackFields(playing = isPlaying()) {
 }
 
 function report() {
-  if (!owns() || pending || pageHidden) return Promise.resolve();
-  const epoch = state.epoch;
-  const currentSession = session;
+  if (!owns() || pending || pageHidden) return;
   const fields = playbackFields();
-  const previous = reportPending;
-  if (previous?.epoch === epoch && previous.session === currentSession) {
-    previous.fields = fields;
-    return previous.work;
-  }
-  const update = { epoch, session: currentSession, fields };
-  reportPending = update;
+  if (reportPending) reportPending.fields = fields;
+  else reportPending = { epoch: state.epoch, session, fields, work: null };
+  flushReport();
+}
+
+function flushReport() {
+  const update = reportPending;
+  if (!update || update.work || !owns() || pending || pageHidden) return;
+  const { epoch, session: currentSession } = update;
   update.work = serialize(async () => {
-    if (reportPending === update) reportPending = null;
-    if (!owns() || epoch !== state.epoch || currentSession !== session || pageHidden) return;
+    if (reportPending !== update || !owns() || epoch !== state.epoch
+      || currentSession !== session || pageHidden) return;
+    const fields = update.fields;
+    let retry = false;
     try {
-      await transport("update", epoch, { ...update.fields, seq: ++seq });
+      const snapshot = await transport("update", epoch, { ...fields, seq: ++seq });
+      if (currentSession === session && epoch === state.epoch && owns()) {
+        state = { ...state, items: snapshot.items };
+      }
     } catch (error) {
-      if (currentSession === session && epoch === state.epoch && !pageHidden) handleTransportError(error);
+      if (reportPending !== update || pageHidden) return;
+      retry = error.retryable === true;
+      if (retry) notice("connection-status", error.message);
+      else handleTransportError(error);
+    } finally {
+      update.work = null;
+      if (reportPending === update) {
+        if (update.fields !== fields) flushReport();
+        else if (!retry) reportPending = null;
+      }
     }
   });
-  return update.work;
 }
 
 function startPlayback(item) {
@@ -896,6 +993,7 @@ async function finishTrack() {
   const fields = {
     ...playbackFields(false), ended: true, position_ms: Math.round(audio.duration * 1000),
   };
+  reportPending = null;
   pending = task;
   renderPlayer();
   task.ending = serialize(async () => {
@@ -934,6 +1032,7 @@ function saveOnExit() {
 
 window.addEventListener("pagehide", () => {
   pageHidden = true;
+  reportPending = null;
   saveOnExit();
   audio.pause();
 });
@@ -941,8 +1040,9 @@ window.addEventListener("pageshow", () => {
   if (!pageHidden) return;
   pageHidden = false;
   renderPlayer();
-  poll();
+  poll().then(report);
 });
+window.addEventListener("online", poll);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 
 if ("mediaSession" in navigator) {

@@ -1,11 +1,13 @@
 """Optional real browser handoff test. No personal accounts or listening history."""
 
+import io
 import json
 import os
 import secrets
 import tempfile
 import time
 import unittest
+import wave
 from contextlib import closing
 from pathlib import Path
 from threading import Thread
@@ -14,6 +16,7 @@ from unittest.mock import patch
 from melo_vault import catalog, db, mixes, navidrome, relay
 from tests.test_catalog import playlist, snapshot, song
 from tests.test_real_server import disposable_server
+from tests.test_relay import Upstream
 
 
 def wait_for(page, expression):
@@ -25,29 +28,14 @@ def wait_for(page, expression):
     raise AssertionError(f"Browser state did not converge: {expression}")
 
 
-@unittest.skipUnless(
-    os.environ.get("MELO_TEST_BROWSER") == "1" and os.environ.get("MELO_TEST_NAVIDROME"),
-    "Requires Playwright, Chromium, WebKit and a local Navidrome executable",
-)
-class BrowserPlaybackTest(unittest.TestCase):
-    def setUp(self):
+class BrowserFixture(unittest.TestCase):
+    def start_browser(self):
         from playwright.sync_api import sync_playwright
 
-        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(disposable_server(os.environ["MELO_TEST_NAVIDROME"], self.home))
         self.password = secrets.token_urlsafe(24)
         secret = self.home / "listener.password"
         secret.touch(mode=0o600)
         secret.write_text(self.password)
-        fixture = self.home / "test.json"
-        fixture.write_text(json.dumps(snapshot(
-            playlists=[playlist("study", name="备考")],
-            songs=[song("qqDemo", title="历史收藏", lists=["study"])],
-        )))
-        with closing(db.connect(self.home)) as conn:
-            catalog.import_qq(conn, fixture)
-            navidrome.sync(conn, navidrome.Client.from_home(self.home))
-            mixes.save(conn, "复习", {"include_history": ["备考"]})
         server = self.enterContext(relay.RelayServer(self.home, 0))
         self.reports = self.enterContext(patch.object(server.client, "call", wraps=server.client.call))
         self.url = f"http://127.0.0.1:{server.server_port}/"
@@ -63,7 +51,7 @@ class BrowserPlaybackTest(unittest.TestCase):
         )
         self.addCleanup(self.chromium.close)
 
-    def page(self, browser, device=None):
+    def page(self, browser, device=None, *, tracks=3):
         opts = dict(self.pw.devices[device]) if device else {"viewport": {"width": 1280, "height": 850}}
         opts.pop("default_browser_type", None)
         context = browser.new_context(**opts, locale="zh-CN", service_workers="allow")
@@ -75,7 +63,7 @@ class BrowserPlaybackTest(unittest.TestCase):
         page.goto(self.url)
         page.fill("#password", self.password)
         page.click("#login")
-        wait_for(page, "document.querySelectorAll('#results li.result').length === 3")
+        wait_for(page, f"document.querySelectorAll('#results li.result').length === {tracks}")
         self.assertTrue(page.evaluate("document.body.scrollWidth <= innerWidth"))
         return page
 
@@ -87,6 +75,115 @@ class BrowserPlaybackTest(unittest.TestCase):
             }""")
         except AssertionError as error:
             self.fail(f"Playback failed: {page.locator('#player-status').text_content()} {self.errors} {error}")
+
+
+@unittest.skipUnless(os.environ.get("MELO_TEST_BROWSER") == "1", "Requires Playwright and Chromium")
+class BrowserReconnectTest(BrowserFixture):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.upstream = Upstream()
+        audio = io.BytesIO()
+        with wave.open(audio, "wb") as stream:
+            stream.setparams((1, 1, 8000, 0, "NONE", "not compressed"))
+            stream.writeframes(b"\x80" * (8000 * 100))
+        self.upstream.audio = audio.getvalue()
+        self.upstream.content_type = "audio/wav"
+        (self.home / "navidrome.json").touch(mode=0o600)
+        self.enterContext(patch.object(navidrome.Client, "from_home", return_value=self.upstream))
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, self.upstream.server_key, [
+                {"id": "offline-track", "title": "离线接力测试", "duration": 100},
+            ])
+        self.start_browser()
+
+    def saved_state(self, page):
+        return page.request.get(self.url + "api/state").json()
+
+    def seek(self, page, ms):
+        page.eval_on_selector("#seek", """(seek, ms) => {
+            seek.value = ms;
+            seek.dispatchEvent(new Event('change'));
+        }""", ms)
+
+    def disconnect_with_paused_progress(self, page):
+        page.click("#play-all")
+        self.playing(page)
+        wait_for(page, """() => {
+            const audio = document.querySelector('#audio');
+            return audio.buffered.length && audio.buffered.end(0) >= 90;
+        }""")
+        self.seek(page, 55000)
+        wait_for(page, """async () => {
+            const state = await (await fetch('/api/state')).json();
+            return state.playing && state.position_ms >= 55000;
+        }""")
+        page.context.set_offline(True)
+        with page.expect_event("requestfailed", predicate=lambda request: request.url.endswith("/api/transport")):
+            page.click("#play")
+        with page.expect_event("requestfailed", predicate=lambda request: request.url.endswith("/api/transport")):
+            self.seek(page, 84000)
+        self.assertTrue(page.eval_on_selector("#audio", "audio => audio.paused && audio.currentTime === 84"))
+        saved = self.saved_state(page)
+        self.assertTrue(saved["playing"])
+        self.assertLess(saved["position_ms"], 60000)
+        return saved
+
+    def test_reconnect_saves_latest_paused_seek(self):
+        page = self.page(self.chromium, tracks=1)
+        before = self.disconnect_with_paused_progress(page)
+        page.context.set_offline(False)
+        wait_for(page, """async () => {
+            const state = await (await fetch('/api/state')).json();
+            return !state.playing && state.position_ms === 84000;
+        }""")
+        after = self.saved_state(page)
+        self.assertEqual((after["owner"], after["epoch"]), (before["owner"], before["epoch"]))
+        self.assertTrue(page.eval_on_selector("#audio", "audio => audio.paused"))
+        self.assertEqual(self.errors, [])
+
+    def test_reconnect_discards_progress_after_transfer(self):
+        page = self.page(self.chromium, tracks=1)
+        target = self.page(self.chromium, tracks=1)
+        before = self.disconnect_with_paused_progress(page)
+        target.locator("#claim").click()
+        self.playing(target)
+        page.context.set_offline(False)
+        page.locator("#player-status").get_by_text("播放已切换到另一台设备。").wait_for()
+        after = self.saved_state(target)
+        self.assertEqual(after["epoch"], before["epoch"] + 1)
+        self.assertNotEqual(after["owner"], before["owner"])
+        self.assertTrue(after["playing"])
+        self.assertLess(after["position_ms"], 65000)
+        self.assertEqual(self.errors, [])
+
+    def test_reporting_warning_keeps_audio_playing(self):
+        self.reports.side_effect = OSError("synthetic report error")
+        page = self.page(self.chromium, tracks=1)
+        page.click("#play-all")
+        page.get_by_text("接力状态已保存，音乐服务的播放记录上报失败。", exact=True).wait_for()
+        self.playing(page)
+        self.assertTrue(self.saved_state(page)["playing"])
+        self.assertEqual(self.errors, [])
+
+
+@unittest.skipUnless(
+    os.environ.get("MELO_TEST_BROWSER") == "1" and os.environ.get("MELO_TEST_NAVIDROME"),
+    "Requires Playwright, Chromium, WebKit and a local Navidrome executable",
+)
+class BrowserPlaybackTest(BrowserFixture):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(disposable_server(os.environ["MELO_TEST_NAVIDROME"], self.home))
+        fixture = self.home / "test.json"
+        fixture.write_text(json.dumps(snapshot(
+            playlists=[playlist("study", name="备考")],
+            songs=[song("qqDemo", title="历史收藏", lists=["study"])],
+        )))
+        with closing(db.connect(self.home)) as conn:
+            catalog.import_qq(conn, fixture)
+            navidrome.sync(conn, navidrome.Client.from_home(self.home))
+            mixes.save(conn, "复习", {"include_history": ["备考"]})
+        self.start_browser()
 
     def transfer(self, source, target):
         before = source.evaluate("document.querySelector('#audio').currentTime")

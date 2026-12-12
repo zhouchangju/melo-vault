@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import catalog, db, listening, mixes, navidrome
 from .flow_context import context_command, render_context
-from .mix_spec import require_text
+from .mix_spec import MixSpec, canonical_scene, require_text
 from .nav_transport import clean_text
 
 _HISTORY_DDL = """
@@ -108,7 +108,7 @@ def _preview_item(track, reasons):
     }
 
 
-def _selection(conn, path):
+def _selection(conn, path, scene, library):
     try:
         raw = mixes._read_spec(path)
     except ValueError:
@@ -119,11 +119,11 @@ def _selection(conn, path):
     ):
         raise ValueError("选曲 JSON 需要 items 数组，含 1 至 1000 条选曲")
     lookup = {}
-    for track in catalog.tracks(conn):
+    for track in library:
         lookup[track["key"]] = track
         if track["nav_key"]:
             lookup[track["nav_key"]] = track
-    items, seen = [], set()
+    items, tracks, seen = [], [], set()
     for index, row in enumerate(raw["items"], 1):
         if not isinstance(row, dict) or row.keys() != {"key", "reason"}:
             raise ValueError(f"第 {index} 条选曲只能含 key 和 reason")
@@ -135,24 +135,40 @@ def _selection(conn, path):
         if track["key"] in seen:
             raise ValueError(f"第 {index} 条选曲重复指向同一曲库记录")
         seen.add(track["key"])
+        tracks.append(track)
         items.append(_preview_item(track, [reason]))
+    _check_selection_feedback(conn, tracks, scene)
     return items
 
 
-def _rule_items(conn, spec):
-    result = mixes.generate(conn, spec)
+def _check_selection_feedback(conn, tracks, scene):
+    evidence = mixes.collect_evidence(conn, tracks, MixSpec(scene=scene), datetime.now(UTC))
+    for track in tracks:
+        if mixes._blocked(evidence[track["key"]], scene):
+            raise ValueError(f"选曲 {track['key']} 已被当前负反馈排除")
+
+
+def _rule_roster(conn, name, source, spec, *, playable, library):
+    spec = MixSpec.validate(spec).json()
+    if playable:
+        spec["playable_only"] = True
+    result = mixes.generate(conn, spec, tracks=library)
     items = [
         {field: row[field] for field in ("key", "title", "artists", "album", "duration", "playable", "reasons")}
         for row in result["items"]
     ]
-    return items, result["warnings"]
+    roster = _new_roster(name, source, items, result["warnings"], spec["scene"])
+    roster["playable_only"] = spec["playable_only"]
+    if not spec["playable_only"] and roster["publication"]["skipped"]:
+        roster["warnings"].append("可加 --playable，按同一规则只从可播放曲目重新选歌")
+    return roster
 
 
-def _new_roster(name, source, items, warnings):
+def _new_roster(name, source, items, warnings, scene):
     missing = [{"key": row["key"], "reason": "missing"} for row in items if not row["playable"]]
     playable = [row["key"] for row in items if row["playable"]]
     return {
-        "name": name, "source": source, "items": items, "warnings": warnings,
+        "name": name, "source": source, "items": items, "warnings": warnings, "scene": scene,
         "status": "complete" if playable and not missing else "partial",
         "playable_count": len(playable),
         "publication": {
@@ -175,6 +191,7 @@ def _publish_roster(conn, client, result, *, apply):
     try:
         publication = navidrome.publish(
             conn, client, result["name"], [row["key"] for row in result["items"]], apply=apply,
+            before_write=lambda: _check_roster_feedback(conn, result["items"], result["scene"]),
         )
     except ValueError as error:
         return _failed_publication(result, str(error))
@@ -200,25 +217,45 @@ def _publish_roster(conn, client, result, *, apply):
 
 def _curate_command(args, conn):
     name = _playlist_name(args.name)
+    library = catalog.tracks(conn, server_key=args.server_key)
     if args.selection is not None:
-        items = _selection(conn, args.selection)
-        source, warnings = "selection", []
+        if args.playable:
+            raise ValueError("--playable 只用于按规则选歌")
+        scene = canonical_scene(args.scene) if args.scene is not None else ""
+        with db.transaction(conn, write=False):
+            items = _selection(conn, args.selection, scene, library)
+        result = _new_roster(name, "selection", items, [], scene)
     else:
+        if args.scene is not None:
+            raise ValueError("--scene 只用于 --selection")
         if args.text is not None:
-            source, spec = "text", mixes.parse(conn, args.text)
+            source, spec = "text", mixes.parse(conn, args.text, tracks=library)
         elif args.spec is not None:
             source, spec = "spec", mixes._read_spec(args.spec)
         else:
             source, spec = "saved", mixes.load(conn, name)
-        items, warnings = _rule_items(conn, spec)
-    result = _new_roster(name, source, items, warnings)
+        result = _rule_roster(conn, name, source, spec, playable=args.playable, library=library)
     if args.apply and result["playable_count"]:
         try:
             client = navidrome.Client.from_home(args.home)
         except ValueError as error:
             return _failed_publication(result, str(error))
+        if args.selection is not None:
+            with db.transaction(conn, write=False):
+                _check_roster_feedback(conn, items, scene)
         _publish_roster(conn, client, result, apply=True)
     return result
+
+
+def _check_roster_feedback(conn, items, scene):
+    tracks = {track["key"]: track for track in catalog.tracks(conn)}
+    ordered = []
+    for item in items:
+        key = item["key"]
+        if key not in tracks:
+            raise ValueError(f"选曲 {key} 已不在当前曲库")
+        ordered.append(tracks[key])
+    _check_selection_feedback(conn, ordered, scene)
 
 
 def _ingest(conn, home, client):
@@ -247,6 +284,8 @@ def _import_qq(conn, directory):
 def _refresh_command(args, conn):
     if args.apply and args.name is None and not args.all:
         raise ValueError("刷新并发布需要指定 --name 或 --all")
+    if args.playable and args.name is None and not args.all:
+        raise ValueError("--playable 需要指定 --name 或 --all")
     names = mixes.names(conn) if args.all else []
     if args.name is not None:
         names = [_playlist_name(args.name)]
@@ -276,14 +315,14 @@ def _refresh_command(args, conn):
     playlists = []
     for name, spec in rules:
         try:
-            items, warnings = _rule_items(conn, spec)
+            library = catalog.tracks(conn, server_key=client.server_key if client else None)
+            result = _rule_roster(conn, name, "saved", spec, playable=args.playable, library=library)
         except ValueError as error:
             playlists.append({
                 "name": name, "status": "partial", "items": [], "warnings": [str(error)],
                 "playable_count": 0, "publication": {"state": "failed", "skipped": []},
             })
             continue
-        result = _new_roster(name, "saved", items, warnings)
         if failed and result["playable_count"]:
             result["status"] = "partial"
             result["warnings"].append("刷新有步骤失败，歌单保留为本地预览")
@@ -305,6 +344,8 @@ def _render_roster(result):
         "preview": "发布预览", "verified": "已核验远端顺序", "failed": "未完成发布检查",
     }[publication["state"]]
     lines = [f"{result['name']} · {status} · {state} · 可播放 {result['playable_count']} 首"]
+    if result.get("playable_only"):
+        lines.append("仅从可播放曲目选歌")
     if publication.get("state") in {"preview", "verified"}:
         lines.append(f"通过发布检查 {publication['count']} 首")
     if publication.get("error"):
@@ -361,6 +402,7 @@ def register(subparsers):
     group.add_argument("--name", metavar="NAME", help="运行一个已保存规则")
     group.add_argument("--all", action="store_true", help="运行所有已保存规则")
     refresh.add_argument("--apply", action="store_true", help="将通过检查的曲目发布到 Navidrome")
+    refresh.add_argument("--playable", action="store_true", help="按规则只从可播放曲目选歌")
 
     curate = command("curate", "预览或发布选曲顺序和理由", _curate_command, _render_roster)
     curate.add_argument("name", metavar="NAME", help="歌单名称，省略选曲来源时也是已保存规则名称")
@@ -369,6 +411,8 @@ def register(subparsers):
     group.add_argument("--spec", type=Path, metavar="PATH", help="按 JSON 规则选歌")
     group.add_argument("--selection", type=Path, metavar="PATH", help="按 JSON 中的曲目键和理由顺序选歌")
     curate.add_argument("--apply", action="store_true", help="发布到 Navidrome 并回读核验")
+    curate.add_argument("--playable", action="store_true", help="按规则只从可播放曲目选歌")
+    curate.add_argument("--scene", metavar="SCENE", help="检查有序选曲的场景负反馈")
 
     context = command("context", "读取供选曲使用的本地曲库批次", context_command, render_context)
     context.add_argument("--spec", type=Path, metavar="PATH", help="按 JSON 规则筛选候选")

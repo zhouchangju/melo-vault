@@ -2,12 +2,15 @@
 
 import argparse
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from melo_vault import db, listening, navidrome
+from melo_vault import catalog, db, listening, mixes, navidrome
 
 STORAGE = Path("runtime/data/plugins/melo-listening/storage")
 
@@ -32,6 +35,46 @@ class ListeningTest(unittest.TestCase):
     def ingest(self):
         return listening.ingest(self.conn, self.home, self.server, "Listener")
 
+    def test_new_play_does_not_reactivate_expired_early_stops(self):
+        now = datetime(2026, 3, 10, tzinfo=UTC)
+        at = int(now.timestamp() * 1000)
+        catalog.sync_tracks(self.conn, self.server, [{"id": "track", "title": "A"}])
+        old = record("playback_report", at - 90 * 86400000, state="stopped", position_ms=1100)
+        self.log.write_bytes(old + record("scrobble", at))
+        self.ingest()
+        row = mixes.generate(self.conn, {}, now=now)["items"][0]
+        self.assertFalse(any("早停" in reason for reason in row["reasons"]))
+        self.assertEqual(listening.stats(self.conn, self.server)["early_stops"], 1)
+        self.log.write_bytes(record("playback_report", at, state="stopped", position_ms=2100))
+        self.ingest()
+        later = mixes.generate(self.conn, {}, now=now)["items"][0]
+        self.assertAlmostEqual(row["score"] - later["score"], 0.5)
+        self.assertTrue(any("早停" in reason for reason in later["reasons"]))
+
+    def test_expired_session_does_not_look_like_a_new_play(self):
+        now = datetime(2026, 5, 1, tzinfo=UTC)
+        at = int(now.timestamp() * 1000)
+        catalog.sync_tracks(self.conn, self.server, [{"id": "track", "title": "A"}])
+        self.log.write_bytes(record("playback_report", at - 4 * 86400000, state="playing", position_ms=9000)
+                             + record("playback_report", at, state="expired", position_ms=9000))
+        self.ingest()
+        data = listening.signals(self.conn, self.server)["track"]
+        self.assertEqual(data["last_seen"], (now - timedelta(days=4)).isoformat())
+        self.assertEqual(len(mixes.generate(self.conn, {"exclude_recent_days": 3}, now=now)["items"]), 1)
+
+    def test_listener_history_follows_a_proven_exact_rebind(self):
+        source = {"id": "track", "title": "歌", "artist": "歌手", "album": "唱片"}
+        catalog.sync_tracks(self.conn, self.server, [source], complete=True)
+        self.log.write_bytes(record("scrobble", 3000))
+        self.ingest()
+        catalog.sync_tracks(self.conn, self.server, [
+            source | {"missing": True}, source | {"id": "replacement"}
+        ], complete=True)
+        counts = listening.signals(self.conn, self.server)
+        self.assertEqual(set(counts), {"replacement"})
+        self.assertEqual(counts["replacement"]["plays"], 1)
+        self.assertEqual(listening.history(self.conn, self.server)[0]["nav_id"], "track")
+
     def test_reimport_rotation_and_tail(self):
         start = record("playback_report", 1000, state="starting", position_ms=0)
         stop = record("playback_report", 2000, state="stopped", position_ms=2000)
@@ -49,7 +92,7 @@ class ListeningTest(unittest.TestCase):
                          {"events": 5, "tracks": 1, "plays": 1, "early_stops": 1})
         self.assertEqual(listening.signals(self.conn, self.server), {"track": {
             "last_seen": "1970-01-01T00:00:04+00:00", "plays": 1,
-            "early_stops": 1, "last_position_ms": 7800,
+            "early_stops": 1, "last_position_ms": 7800, "early_stop_times": ["1970-01-01T00:00:02+00:00"],
         }})
         with self.log.open("ab") as stream:
             stream.write(record("scrobble", 8000)[:-1])
@@ -105,3 +148,48 @@ class ListeningTest(unittest.TestCase):
                 self.assertNotIn("test-only-secret", args.renderer(result))
         client = navidrome.Client.from_home(self.home)
         self.assertEqual(listening.signals(self.conn, client.server_key)["track"]["plays"], 0)
+
+    def test_selecting_from_cli_and_context_uses_new_events_without_remote_sync(self):
+        config = {"url": "http://127.0.0.1:1", "username": "listener", "password_file": "secret"}
+        for name, data in (("navidrome.json", json.dumps(config)), ("secret", "fixture")):
+            path = self.home / name
+            path.touch(mode=0o600)
+            path.write_text(data)
+        backend = navidrome.Client.from_home(self.home).server_key
+        catalog.sync_tracks(self.conn, backend, [{"id": "track", "title": "A"}])
+        now = int(datetime.now(UTC).timestamp() * 1000)
+        self.log.write_bytes(record("scrobble", now))
+
+        def run(*args):
+            data = subprocess.check_output([
+                sys.executable, "-m", "melo_vault", "--home", str(self.home), "--json", *args,
+            ])
+            return json.loads(data)
+
+        self.assertEqual(run("mix", "避开最近7天听过的歌")["items"], [])
+        with self.log.open("ab") as stream:
+            stream.write(record("scrobble", now - 120000))
+        self.assertEqual(run("context")["items"][0]["play_count"], 2)
+        self.assertEqual(run("listening", "import")["unchanged"], 2)
+
+    def test_offline_previews_scope_playable_tracks_and_events_without_a_password(self):
+        config = {"url": "http://127.0.0.1:1", "username": "listener", "password_file": "absent"}
+        path = self.home / "navidrome.json"
+        path.touch(mode=0o600)
+        path.write_text(json.dumps(config))
+        backend = navidrome.Client(config["url"], config["username"], "fixture").server_key
+        catalog.sync_tracks(self.conn, backend, [{"id": "track", "title": "当前录音"}])
+        catalog.sync_tracks(self.conn, "previous", [{"id": "old", "title": "旧账号", "starred": True}])
+        listening.ingest(self.conn, self.home, backend, "listener")
+        mixes.save(self.conn, "当前曲库", {"limit": 1, "playable_only": True})
+        self.log.write_bytes(record("scrobble", int(datetime.now(UTC).timestamp() * 1000)))
+
+        for args in (("mix", "--name", "当前曲库"), ("mixes", "run", "当前曲库"),
+                     ("curate", "当前曲库"), ("context",)):
+            with self.subTest(args=args):
+                result = json.loads(subprocess.check_output([
+                    sys.executable, "-m", "melo_vault", "--home", str(self.home), "--json", *args,
+                ], stderr=subprocess.STDOUT))
+                self.assertEqual([row["title"] for row in result["items"]], ["当前录音"])
+                if args[0] == "context":
+                    self.assertEqual(result["items"][0]["play_count"], 1)

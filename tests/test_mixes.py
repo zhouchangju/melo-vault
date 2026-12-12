@@ -400,7 +400,8 @@ class MixTest(unittest.TestCase):
     def test_listening_and_backend_counts_are_not_summed_and_early_stop_fades(self):
         self.add_nav(child("nav-a", playCount=7, played="2026-01-01T00:00:00Z"))
         signals = {
-            "nav-a": {"last_seen": "2026-02-06T00:00:00Z", "plays": 4, "early_stops": 2}
+            "nav-a": {"last_seen": "2026-02-06T00:00:00Z", "plays": 4, "early_stops": 2,
+                      "early_stop_times": ["2026-02-06T00:00:00Z", "2026-02-04T00:00:00Z"]}
         }
         with patch("melo_vault.listening.signals", return_value=signals):
             row = self.results({})["items"][0]

@@ -1,6 +1,7 @@
 """Validated rules for dynamic mixes and the local Chinese request grammar."""
 
 import re
+import secrets
 import unicodedata
 from collections import defaultdict
 from dataclasses import asdict, dataclass, fields
@@ -31,13 +32,15 @@ SCENES = {
     "sleep": ("sleep", "睡觉", "睡前", "助眠"),
     "workout": ("workout", "运动", "跑步", "健身", "提神", "热血"),
     "calm": ("calm", "安静", "平静"),
-    "sad": ("sad", "伤感", "难过"),
+    "sad": ("sad", "伤感", "忧伤", "难过"),
     "happy": ("happy", "开心", "轻快", "快乐"),
     "commute": ("commute", "通勤", "开车", "在路上", "上下班路上", "上班路上", "下班路上"),
-    "night_drive": ("night_drive", "晚上开车", "夜晚开车", "夜间开车", "夜间驾车", "夜驾"),
+    "singing": ("singing", "唱歌", "跟唱", "ktv", "karaoke"),
+    "night_drive": ("night_drive", "晚上开车", "夜晚开车", "夜间开车", "夜间驾驶", "夜间驾车", "夜驾"),
 }
 _SCENE_ALIASES = {name: scene for scene, names in SCENES.items() for name in names}
 ENERGY_LABELS = {"energizing": "提神", "steady": "平稳"}
+NO_RECORDING_YEARS = "曲库缺少可靠的发行年份，无法按年代筛选。可指定已知的年代歌单或分类「标签」"
 
 
 def canonical_scene(value) -> str:
@@ -70,10 +73,13 @@ class MixSpec:
     instrumental_only: bool = False
     prefer_less_vocals: bool = False
     prefer_steady: bool = False
+    prefer_familiar: bool = False
     energy_sequence: tuple[str, ...] = ()
     limit: int = 20
     scene: str = ""
     exclude_recent_days: int = 0
+    year_from: int | None = None
+    year_to: int | None = None
     target_minutes: float | None = None
     mode: str = "balanced"
     seed: str = ""
@@ -103,6 +109,14 @@ class MixSpec:
             value = getattr(spec, name)
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{name}需要 {low} 至 {high} 的整数")
+        for name in ("year_from", "year_to"):
+            value = getattr(spec, name)
+            if value is not None and (
+                type(value) is not int or not 1 <= value <= catalog.MAX_RECORDING_YEAR
+            ):
+                raise ValueError(f"{name}需要 1 至 {catalog.MAX_RECORDING_YEAR} 的整数")
+        if spec.year_from is not None and spec.year_to is not None and spec.year_from > spec.year_to:
+            raise ValueError("year_from 不能晚于 year_to")
         minutes = spec.target_minutes
         if minutes is not None and (
             type(minutes) not in (int, float) or not 0 < minutes <= 1440
@@ -155,8 +169,50 @@ _OLD = r"(?:以前的?|历史的?|过去的?|曾经的?)"
 _CURRENT = r"(?:现在的?|当前的?|目前的?)"
 _SCOPE = rf"({_OLD}|{_CURRENT})?\s*" + _LIST_SCOPE + _LIST
 _PLAYLIST_ERROR = "QQ 歌单名称未知或有重名，请用 melo lists --history 核对并指定 id:ID"
-_REQUEST_PREFIX = r"(?:我想听|想听|给我来|给我|推荐|来)\s*"
-_CONSTRAINT = r"^(?:不要|别|排除|避开|拒绝|必须|只能|只要|不含|不在|去掉)"
+_REQUEST_PREFIX = (
+    r"(?:我想听|想听|帮我\s*(?:找(?:出)?|选(?:出)?|挑(?:出)?|推荐|播放)|"
+    r"给我(?:来|找|选|推荐)?|播放|推荐|找(?:出)?|来)\s*(?:一些|几曲|一份)?\s*"
+)
+_TRACK_SUFFIX = r"的(?:歌曲|音乐|歌)$"
+_NEGATIVE = r"(?:不要|别(?:太)?|排除|避开|拒绝|不含|去掉|跳过)"
+_NEGATED_CLAUSE = re.compile(rf"^(?:尽量\s*)?(?:{_NEGATIVE}|没放进|没加入|不在|不重复)")
+_NEGATION_JOIN = re.compile(r"\s*(?:的?(?:歌曲|歌单|音乐|歌)\s*)?(?:和|或|以及|、(?!\s*但))")
+_CONSTRAINT = re.compile(rf"^(?:(?:尽量|但是?)\s*)?(?:{_NEGATIVE}|必须|只能|只要|不在)")
+_CONNECTORS = re.compile(
+    r"(?:(?:帮我|给我|生成(?:一个|一张)?|我想听|想听|播放|来点|来些|来|推荐|"
+    r"挑出|选出|找出|选歌|挑|选|找|一些|一份|的歌单|的音乐|的歌|的|歌单|歌曲|音乐|歌|"
+    r"但是|但|并且|以及|和|且)|" + _PUNCT + r"|\x00)*"
+)
+_SAD_LABELS = ("伤感", "忧伤", "难过", "sad")
+_RECENCY_UNITS = {"天": 1, "日": 1, "周": 7, "星期": 7, "月": 30, "年": 365}
+_RECENCY_WINDOW = rf"(?:(半年)|({_NUM})\s*(?:个)?\s*({'|'.join(_RECENCY_UNITS)}))?"
+_ERA = (
+    r"(?<![0-9])(?:"
+    r"(?P<first>[0-9]{4})\s*年?\s*(?:到|至|[-–—~])\s*(?P<last>[0-9]{4})\s*年"
+    r"|(?P<around>[0-9]{4})\s*年?\s*前后"
+    r"|(?P<decade>[0-9]{4}|[0-9]{2})\s*年代"
+    r"|(?P<exact>[0-9]{4})\s*年)"
+)
+_FAMILIAR = r"(?:旋律|曲调)\s*熟悉|熟悉的(?:旋律|曲调)"
+
+
+def _era_bounds(match):
+    if match["first"]:
+        return int(match["first"]), int(match["last"])
+    if match["around"]:
+        year = int(match["around"])
+        if year == 0:
+            raise ValueError("年份需要正整数")
+        return max(1, year - 2), min(catalog.MAX_RECORDING_YEAR, year + 2)
+    if match["decade"]:
+        decade = int(match["decade"])
+        if decade % 10:
+            raise ValueError("年代请写成 90 年代或 2000 年代等整十年")
+        if len(match["decade"]) == 2:
+            decade += 2000 if decade < 30 else 1900
+        return decade, decade + 9
+    year = int(match["exact"])
+    return year, year
 
 
 class PlaylistIndex:
@@ -201,16 +257,29 @@ class PlaylistIndex:
         return scope, next(iter(matches))
 
 
-def parse(conn, text: str) -> dict:
+def parse(conn, text: str, *, tracks=None) -> dict:
     """Translate the supported Chinese clauses into the same JSON rules as --spec."""
     text = unicodedata.normalize("NFKC", require_text(text, "选歌请求", maximum=1000))
     original = text
     spec = {}
     playlists = None
 
+    def catalog_tracks():
+        nonlocal tracks
+        if tracks is None:
+            tracks = catalog.tracks(conn)
+        return tracks
+
     def consume(pattern, accept):
         nonlocal text
-        text = re.sub(pattern, lambda match: (accept(match), "\x00")[1], text, flags=re.IGNORECASE)
+
+        def replace(match):
+            if _NEGATED_CLAUSE.match(match[0].lstrip()) and _NEGATION_JOIN.match(text, match.end()):
+                raise ValueError("排除条件请用逗号分开，并逐项写明要排除的内容")
+            accept(match)
+            return "\x00"
+
+        text = re.sub(pattern, replace, text, flags=re.IGNORECASE)
 
     def append(field, value):
         spec.setdefault(field, []).append(value)
@@ -219,6 +288,25 @@ def parse(conn, text: str) -> dict:
         if field in spec and spec[field] != value:
             raise ValueError("请求里有冲突的条件，请分别选歌或使用 --spec")
         spec[field] = value
+
+    def finish():
+        for field in ("current", "history", "titles", "albums", "artists", "genres", "tags", "labels"):
+            included = spec.get(f"include_{field}", spec.get(field, ()))
+            excluded = spec.get(f"exclude_{field}", ())
+            if set(map(normalize, included)) & set(map(normalize, excluded)):
+                raise ValueError("请求里有同时包含和排除的条件，请分别选歌")
+        if spec.get("scene") == "sad" and set(_SAD_LABELS).intersection(
+            map(normalize, spec.get("exclude_labels", ()))
+        ):
+            raise ValueError("请求里同时要求伤感和排除伤感，请选择其一")
+        if spec.get("liked_only") is False:
+            raise ValueError("暂不支持排除全部喜欢的歌，请指定要排除的歌单")
+        validated = MixSpec.validate(spec)
+        if (validated.year_from is not None or validated.year_to is not None) and not any(
+            track["year"] is not None for track in catalog_tracks()
+        ):
+            raise ValueError(NO_RECORDING_YEARS)
+        return validated.json()
 
     def playlist_index():
         nonlocal playlists
@@ -240,7 +328,9 @@ def parse(conn, text: str) -> dict:
 
     consume(r"(?:参考|优先)(?:从)?\s*(?:" + _OLD + r")?\s*" + _LIST_SCOPE + _LIST,
             lambda m: append_playlist("prefer", "history", m[1]))
-    consume(r"(?:参考|优先)(?:从)?(?:备考)?(?:以前(?:备考)?|过去(?:备考)?)(托福|toefl)(?:时)?(?:收藏|收集|保存)的歌",
+    consume(r"(?:参考|优先)(?:从)?\s*(?:备考\s*)?(?:以前|过去|曾经)\s*(?:的?\s*(?:备考|准备)\s*)?"
+            r"(?!的|时|期间)([a-z0-9\u4e00-\u9fff][a-z0-9 \u4e00-\u9fff]{0,39}?)"
+            r"\s*(?:备考)?\s*(?:时|期间)?\s*的?\s*(?:收藏|收集|保存)(?:的歌)?",
             lambda m: append("prefer_history", _study_playlist(playlist_index(), m[1])))
     consume(r"(?:没放进|不在|排除|不要|避开|去掉|没加入)\s*" + _SCOPE,
             lambda m: playlist_clause(m, "exclude", "current"))
@@ -252,12 +342,25 @@ def parse(conn, text: str) -> dict:
 
     for label, field in (("歌手", "artists"), ("专辑", "albums"), ("流派", "genres"),
                          ("风格", "genres"), ("标签", "tags"), ("分类", "labels")):
-        consume(r"(不要|排除|避开)?\s*" + label + r"\s*[:=]?\s*" + _LIST,
+        consume(rf"({_NEGATIVE})?\s*" + label + r"\s*[:=]?\s*" + _LIST,
                 lambda m, field=field: append("exclude_" + field if m[1] else field, m[2]))
-    consume(r"(不要|排除|避开)?\s*《([^》]+)》",
+    consume(rf"({_NEGATIVE})?\s*《([^》]+)》",
             lambda m: append("exclude_titles" if m[1] else "titles", m[2]))
-    consume(r"(?:避开|排除|不要|跳过|不重复)\s*最近\s*(" + _NUM + r")\s*天(?:内)?(?:听过|播放过|播过)的?(?:歌|音乐)?",
-            lambda m: assign("exclude_recent_days", _number(m[1])))
+
+    def exclude_recent(match):
+        half_year, amount, unit = match.groups()
+        if half_year:
+            days = 180
+        else:
+            days = _number(amount) * _RECENCY_UNITS[unit] if amount else 7
+        if days == 0:
+            raise ValueError("排除最近播放需要大于零的时间范围")
+        assign("exclude_recent_days", days)
+
+    recent = rf"(?:最近|近|过去)\s*{_RECENCY_WINDOW}\s*(?:内)?\s*"
+    played = r"(?:听过|播放过|播过)的?"
+    consume(rf"(?:尽量\s*)?(?:{_NEGATIVE}|不重复)\s*{recent}{played}", exclude_recent)
+    consume(rf"{recent}(?:没(?:有)?|未){played}", exclude_recent)
     consume(r"(?:半小时|半个小时)", lambda m: assign("target_minutes", 30))
     consume(r"(" + _NUM + r")\s*(?:分钟|分)", lambda m: assign("target_minutes", _number(m[1])))
     consume(r"(" + _NUM + r")\s*(?:个)?小时", lambda m: assign("target_minutes", _number(m[1]) * 60))
@@ -271,46 +374,76 @@ def parse(conn, text: str) -> dict:
     terms = "|".join(energy_terms)
     consume(rf"前半段\s*(?:更|偏)?\s*({terms})[\s,，、；;]*后半段\s*(?:更|偏)?\s*({terms})",
             lambda m: assign("energy_sequence", [energy_terms[m[1]], energy_terms[m[2]]]))
-    consume(r"(?:只要能播的|只选可播放|只要可播放|只看可播放|可播放的|能播放的|能听的|能播的)",
+    consume(r"(?:(?:只(?:要|选|看|听|播放))\s*)?(?:可播放|能播放|能听|能播)(?:\s*的|(?=$|[\x00\s,，。！？?；;]))",
             lambda m: assign("playable_only", True))
     consume(r"(?:纯音乐|器乐曲?|无人声(?:的歌)?|没有人声的歌)", lambda m: assign("instrumental_only", True))
-    consume(r"(?:只挑|只选|只要|只听|挑出|选出|选|挑)?\s*(?:我喜欢|我最喜欢|我点赞)(?:的歌|的)?",
-            lambda m: assign("liked_only", True))
+    consume(rf"({_NEGATIVE}\s*)?(?:(?:只挑|只选|只要|只听|挑出|选出|选择|选|挑|听)\s*)?"
+            r"(?:我最喜欢|我喜欢|我点赞)(?:的歌曲|的歌|的)?",
+            lambda m: assign("liked_only", not m[1]))
+
+    consume(r"换一批", lambda m: spec.setdefault("seed", secrets.token_hex(16)))
+    consume(r"(?:^|(?<=[\x00,，、；;]))\s*(?:(?:今天|今晚|现在)\s*)?"
+            r"(?:我)?(?:想听|听)\s*(?:一?点|些)?\s*(?:什么|啥)(?=$|[\x00,，。！？?；;])",
+            lambda m: assign("mode", "balanced"))
     for pattern, mode in (
         (r"(?:重新发现|重温|怀旧|(?:看看\s*)?(?:经典)?老歌|以前收藏的歌|旧收藏)", "old"),
-        (r"(?:探索|发现|没怎么听过的歌|少听的歌|换点口味|换一批|新鲜点)", "discover"),
+        (r"(?:探索|发现|没怎么听过的歌|少听的歌|换点口味|新鲜点)", "discover"),
         (r"(?:常听的歌|最爱的歌|最爱|偏爱|收藏优先)", "favorites"),
         (r"(?:随便(?:听听)?|随机)", "random"),
     ):
         consume(pattern, lambda m, mode=mode: assign("mode", mode))
-    consume(r"(?:适合|准备|用来|用于|想要|适于|心情|带点|给)\s*(" + _SCENE_WORDS + r")",
-            lambda m: assign("scene", canonical_scene(m[1])))
+    if "seed" in spec:
+        spec.setdefault("mode", "random")
+    consume(rf"({_NEGATIVE})\s*(?:有点|太)?\s*(?:伤感|忧伤|难过)(?=$|[\x00\s,，。！？?；;的歌音但且])",
+            lambda m: spec.setdefault("exclude_labels", []).extend(_SAD_LABELS))
+    consume(r"华语(?=(?:歌曲|音乐|歌)(?:单)?(?:$|[\x00\s,，。！？?；;]))",
+            lambda m: append("labels", "华语"))
+    consume(r"(?:适合\s*)?(?:我\s*)?(?:自己\s*)?(?:能|可以)\s*(?:跟着)?唱(?=的歌)",
+            lambda m: assign("scene", "singing"))
+    consume(r"(?:适合\s*(?:准备\s*)?|准备|用来|用于|想要|适于|心情|带点|给)\s*("
+            + _SCENE_WORDS + r"|工作|上班)(?:时(?:候)?)?(?:听(?=的|[\x00\W]|$))?",
+            lambda m: assign("scene", "focus" if m[1] in {"工作", "上班"} else canonical_scene(m[1])))
     consume(r"(?:^|(?<=[\x00,，、；;]))\s*(?:上下班|上班|下班)路上听(?=$|[\x00,，。！？?；;])",
             lambda m: assign("scene", "commute"))
     consume(r"(?:^|[\x00\s,，])(?:的)?(" + _SCENE_WORDS + r")(?:歌单|的歌单|的歌|的音乐)?(?=$|[\x00\s,，。])",
             lambda m: assign("scene", canonical_scene(m[1])))
 
-    connectors = r"(?:(?:帮我|给我|生成(?:一个|一张)?|我想听|想听|来点|来些|来|推荐|挑出|选出|找出|选歌|挑|选|找|一些|的歌单|的音乐|的歌|的|歌单|音乐|歌曲|歌|但是|但|并且|以及|和|且)|" + _PUNCT + r"|\x00)*"
-    if spec and re.fullmatch(connectors, text):
-        return MixSpec.validate(spec).json()
+    def release_era(match):
+        first, last = _era_bounds(match)
+        assign("year_from", first)
+        assign("year_to", last)
 
-    request_prefix = re.match(r"^" + _REQUEST_PREFIX, text.strip())
-    remaining = text.strip()[request_prefix.end():] if request_prefix else text
-    remaining = remaining.strip("\x00 \t,，。！？?")
-    track_request = "limit" in spec or bool(request_prefix and (
-        request_prefix[0].strip() in {"我想听", "想听"} or re.search(r"的(?:歌|音乐)$", remaining)
-    ))
+    consume(_ERA, release_era)
+    consume(_FAMILIAR, lambda m: assign("prefer_familiar", True))
+    if spec and _CONNECTORS.fullmatch(text):
+        return finish()
+
+    clauses = [
+        clause.strip() for clause in re.split(r"[\x00,，。！？?、；;]+", text)
+        if not _CONNECTORS.fullmatch(clause)
+    ]
     names = []
-    if not re.search(r"[「」『』《》,，；;]", original):
-        names.append((original, True))
-    if remaining and "\x00" not in remaining and remaining != original:
-        names.extend((name, False) for name in (remaining, re.sub(r"的(?:歌|音乐)$", "", remaining)))
-    names = [(name, whole_request) for name, whole_request in names if name and not re.match(_CONSTRAINT, name)]
+    if not re.search(r'[「」『』《》“”",，；;]', original):
+        names.append((original, False, True))
+    if len(clauses) == 1:
+        clause = clauses[0]
+        if spec:
+            clause = re.sub(r"^(?:的|但是?|并且|以及|且)\s*|\s*(?:但是?|并且|以及|且)$", "", clause)
+        prefix = re.match(_REQUEST_PREFIX, clause)
+        name = clause[prefix.end():] if prefix else clause
+        spoken_request = (
+            bool(re.match(_REQUEST_PREFIX, original)) or "limit" in spec
+            or bool(re.search(_TRACK_SUFFIX, name))
+        )
+        names.extend((candidate, spoken_request, False) for candidate in (
+            name, re.sub(_TRACK_SUFFIX, "", name).strip(),
+        ) if candidate != original)
+    names = [(name, tracks_requested, whole_request) for name, tracks_requested, whole_request in names
+             if name and not _CONSTRAINT.match(name)]
     if names:
-        tracks = catalog.tracks(conn)
         index = playlist_index()
-        for name, whole_request in names:
-            field = _catalog_entity(tracks, index, name, tracks_requested=track_request and not whole_request)
+        for name, tracks_requested, whole_request in names:
+            field = _catalog_entity(catalog_tracks(), index, name, tracks_requested=tracks_requested)
             if field:
                 if whole_request:
                     spec.clear()
@@ -318,7 +451,7 @@ def parse(conn, text: str) -> dict:
                     append_playlist("include", "auto", name)
                 else:
                     append(field, name)
-                return MixSpec.validate(spec).json()
+                return finish()
     raise ValueError("选歌请求含未识别的条件，请改写或用 --spec 提交明确规则")
 
 
@@ -341,9 +474,13 @@ def _catalog_entity(tracks, index, name, *, tracks_requested=False):
 
 def _study_playlist(index, cue):
     aliases = {"托福", "toefl"} if normalize(cue) in {"托福", "toefl"} else {normalize(cue)}
+    subject_patterns = [
+        rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])" if alias.isascii() else re.escape(alias)
+        for alias in aliases
+    ]
     matches = {
         index.resolve(name, "history")[1] for name in index.history
-        if any(alias in name for alias in aliases)
+        if any(re.search(pattern, name) for pattern in subject_patterns)
     }
     if len(matches) != 1:
         raise ValueError("无法确定对应的历史备考歌单，请用「歌单名」或规则中的 id:ID 指定")

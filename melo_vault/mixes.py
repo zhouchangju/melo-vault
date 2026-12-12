@@ -15,6 +15,7 @@ from .db import transaction
 from .mix_rules import INSTRUMENTAL, Cue, feature_cue, scene_hint
 from .mix_spec import (
     ENERGY_LABELS,
+    NO_RECORDING_YEARS,
     MixSpec,
     PlaylistIndex,
     canonical_scene,
@@ -283,7 +284,7 @@ class Evidence:
     last_played: datetime | None
     plays: int
     early_stops: int
-    listening_seen: datetime | None
+    early_stop_times: tuple[datetime, ...]
     old_since: datetime | None
     playable: bool
     liked: bool
@@ -349,7 +350,8 @@ class Evidence:
             annotations, [row for row in active if row["scene"] in scopes],
             [row for row in active if row["scene"] in feature_scopes], last_played,
             max(track["play_count"] or 0, signal.get("plays") or 0),
-            signal.get("early_stops") or 0, listening_seen,
+            signal.get("early_stops") or 0,
+            tuple(_timestamp(t) for t in signal.get("early_stop_times", ())),
             min((_timestamp(row["snapshot_at"]) for row in history), default=None),
             bool(track["nav_id"] and not track["missing"]), liked,
             organize.labels(track, annotations, suggested, metrics), metrics,
@@ -446,6 +448,13 @@ def _score(item, spec, playlists, profile, now):
             reasons.append(f"匹配{label} · {'、'.join(matches)}")
     if spec.keys:
         reasons.append("匹配指定曲目版本")
+    if spec.year_from is not None or spec.year_to is not None:
+        reasons.append(f"匹配发行年份 · Navidrome 曲目标签 {track['year']}")
+    if spec.prefer_familiar:
+        if item.plays:
+            add(min(item.plays, 10) / 5, f"熟悉度线索 · 已记录播放 {item.plays} 次")
+        if item.liked:
+            add(1.0, "熟悉度线索 · 喜欢")
     if spec.instrumental_only:
         if item.tags & INSTRUMENTAL:
             reasons.append("纯音乐依据 · 手工标签")
@@ -475,10 +484,10 @@ def _score(item, spec, playlists, profile, now):
         age = _age_days(item.last_played, now)
         if age < 7:
             add(-(7 - age) * 0.20, "近期有播放或监听记录")
-    if item.listening_seen and item.early_stops:
-        age = _age_days(item.listening_seen, now)
-        if age < 14:
-            add(-min(item.early_stops, 3) * (14 - age) / 28, "近期监听有早停信号，降低重复推荐")
+    penalty = sum((14 - _age_days(stamp, now)) / 28 for stamp in item.early_stop_times
+                  if stamp is not None and now - timedelta(days=14) < stamp <= now)
+    if penalty:
+        add(-penalty, "近期监听有早停信号，降低重复推荐")
     if item.last_played is None and spec.mode == "discover":
         if item.plays == 0:
             add(1.65, "探索候选 · 曲库中没有播放记录")
@@ -626,14 +635,18 @@ def collect_evidence(conn, tracks, spec, now):
     }
 
 
-def generate(conn, spec, *, now=None) -> dict:
+def generate(conn, spec, *, now=None, tracks=None) -> dict:
     """Apply rules, rank recordings with local evidence, and explain the results."""
     spec = MixSpec.validate(spec)
     now = datetime.now(UTC) if now is None else _timestamp(now)
     if now is None:
         raise ValueError("now 需要有效的 ISO 8601 时间")
     with transaction(conn, write=False):
-        tracks = catalog.tracks(conn)
+        if tracks is None:
+            tracks = catalog.tracks(conn)
+        filter_year = spec.year_from is not None or spec.year_to is not None
+        if filter_year and not any(track["year"] is not None for track in tracks):
+            raise ValueError(NO_RECORDING_YEARS)
         playlists = _resolve_playlists(conn, spec)
         evidence = collect_evidence(conn, tracks, spec, now)
     profile = _profile(evidence.values(), spec.scene)
@@ -647,10 +660,19 @@ def generate(conn, spec, *, now=None) -> dict:
     if spec.prefer_steady:
         features.add("steady")
     cues = {}
+    unknown_year = 0
     for item in evidence.values():
         if not _matches(item, spec, playlists, now):
             continue
         track = item.track
+        if filter_year:
+            year = track["year"]
+            if year is None:
+                unknown_year += 1
+                continue
+            if (spec.year_from is not None and year < spec.year_from
+                    or spec.year_to is not None and year > spec.year_to):
+                continue
         score, reasons, scene_evidence = _score(item, spec, playlists, profile, now)
         tie_break = _rotation(seed, track["key"]) if seed else 0.0
         if spec.mode == "random":
@@ -673,7 +695,7 @@ def generate(conn, spec, *, now=None) -> dict:
             reasons.append(_cue_reason("平稳偏好 · ", steady))
         scene_evidence_by_key[track["key"]] = scene_evidence
         candidates.append({
-            **{name: track[name] for name in ("key", "title", "artists", "album", "nav_id", "duration")},
+            **{name: track[name] for name in ("key", "title", "artists", "album", "nav_id", "duration", "year")},
             "playable": item.playable, "reasons": reasons,
             "score": score, "tie_break": tie_break,
             "annotations": item.annotations,
@@ -690,6 +712,10 @@ def generate(conn, spec, *, now=None) -> dict:
         warnings.append("没有符合规则的曲目")
     elif not items:
         warnings.append("没有可用于本次时长目标的曲目")
+    if unknown_year:
+        warnings.append(f"{unknown_year} 首符合其他筛选条件的曲目缺少可靠的发行年份，未入选")
+    if spec.prefer_familiar:
+        warnings.append("熟悉度排序参考播放记录和喜欢状态，曲库无法直接判断旋律熟悉度")
     if spec.scene and items and not any(scene_evidence_by_key[row["key"]] for row in items):
         warnings.append("本次候选没有该场景的适配证据，排序参考已有个人偏好")
     if spec.mode == "old" and items and not any(evidence[row["key"]].old_since for row in items):
@@ -745,8 +771,9 @@ def _read_spec(path):
 def _mix_command(args, conn):
     if sum(value is not None for value in (args.text, args.spec, args.name)) != 1:
         raise ValueError("请指定一份选歌请求、--spec 或 --name")
+    tracks = catalog.tracks(conn, server_key=args.server_key)
     if args.text is not None:
-        spec = parse(conn, args.text)
+        spec = parse(conn, args.text, tracks=tracks)
     elif args.spec is not None:
         spec = _read_spec(args.spec)
     else:
@@ -756,7 +783,7 @@ def _mix_command(args, conn):
         spec["playable_only"] = True
     if args.limit is not None:
         spec["limit"] = args.limit
-    result = generate(conn, spec)
+    result = generate(conn, spec, tracks=tracks)
     if args.save is not None:
         result["saved"] = save(conn, args.save, result["spec"])["name"]
     return result
@@ -808,7 +835,7 @@ def register(subparsers) -> None:
     """Register mix selection, saved rules, and local annotations with the CLI."""
     def command(parsers, name, label, handler, renderer):
         parser = parsers.add_parser(name, help=label, description=label)
-        parser.set_defaults(handler=handler, renderer=renderer)
+        parser.set_defaults(handler=handler, renderer=renderer, server_key=None)
         return parser
 
     mix = command(subparsers, "mix", "按请求生成选歌结果", _mix_command, _render_mix)
@@ -826,8 +853,9 @@ def register(subparsers) -> None:
             lambda result: "\n".join(result) or "暂无已保存的选歌方案")
     command(commands, "show", "查看规则", lambda args, conn: load(conn, args.name),
             lambda result: json.dumps(result, ensure_ascii=False, indent=2)).add_argument("name")
-    command(commands, "run", "重新选歌", lambda args, conn: generate(conn, load(conn, args.name)),
-            _render_mix).add_argument("name")
+    command(commands, "run", "重新选歌", lambda args, conn: generate(
+        conn, load(conn, args.name), tracks=catalog.tracks(conn, server_key=args.server_key),
+    ), _render_mix).add_argument("name")
 
     entry = command(
         subparsers, "feedback", "记录曲目偏好",

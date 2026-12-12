@@ -9,7 +9,7 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from . import catalog, db
+from . import catalog, db, nav_transport
 
 _STAT_LABELS = {
     "tracks": "曲目",
@@ -199,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         parser = Parser(prog="melo", description="Melo Vault 个人音乐曲库")
         parser.add_argument("--home", type=Path, metavar="PATH", help="曲库数据目录")
         parser.add_argument("--json", action="store_true", help="以 JSON 输出")
-        commands = parser.add_subparsers(required=True)
+        commands = parser.add_subparsers(dest="command", required=True)
         register(commands)
         for module in (navidrome, mixes, listening, runtime, flow, relay, organize):
             module.register(commands)
@@ -212,6 +212,11 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("无法展开曲库数据目录。") from None
         if getattr(args, "requires_db", True):
             with closing(db.connect(args.home)) as conn:
+                if args.command in ("mix", "mixes", "context", "curate"):
+                    account = nav_transport.configured_account(args.home)
+                    if account:
+                        listening.catch_up(conn, args.home, account)
+                    args.server_key = account.server_key if account else None
                 result = args.handler(args, conn)
         else:
             result = args.handler(args, None)

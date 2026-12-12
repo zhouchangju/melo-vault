@@ -22,7 +22,7 @@ def _memberships(track):
 def _context_row(track, evidence):
     return {
         field: track[field]
-        for field in ("key", "title", "artists", "album", "duration", "genre", "rating", "starred")
+        for field in ("key", "title", "artists", "album", "year", "duration", "genre", "rating", "starred")
     } | {
         "playable": evidence.playable, "liked": evidence.liked,
         "memberships": _memberships(track),
@@ -47,12 +47,13 @@ def context_command(args, conn):
     scene = canonical_scene(args.scene) if args.scene is not None else spec.scene if spec else ""
     now = datetime.now(UTC)
     with db.transaction(conn, write=False):
-        tracks = {row["key"]: row for row in catalog.tracks(conn)}
+        library = catalog.tracks(conn, server_key=args.server_key)
+        tracks = {row["key"]: row for row in library}
         selected = sorted(tracks)
         warnings = []
         reasons = {}
         if spec is not None:
-            result = mixes.generate(conn, spec.json() | {"scene": scene}, now=now)
+            result = mixes.generate(conn, spec.json() | {"scene": scene}, now=now, tracks=library)
             reasons = {row["key"]: row["reasons"] for row in result["items"]}
             selected = list(reasons)
             warnings = result["warnings"]

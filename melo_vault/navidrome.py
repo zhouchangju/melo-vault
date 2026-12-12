@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 import unicodedata
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -114,7 +114,7 @@ def _census(client: Client, expected: int) -> Iterator[dict]:
 def sync(conn: sqlite3.Connection, client: Client) -> dict:
     """Check a complete census before changing catalog availability."""
     with db.transaction(conn):
-        known = list(conn.execute("SELECT server_key, nav_id, title, missing FROM nav_track"))
+        known = list(conn.execute("SELECT nav_key, server_key, nav_id, title, missing FROM nav_track"))
         if any(row["server_key"] != client.server_key for row in known):
             raise NavidromeError("当前曲库属于另一个 Navidrome 服务或账号")
         start = _scan_snapshot(client)
@@ -132,7 +132,9 @@ def sync(conn: sqlite3.Connection, client: Client) -> dict:
             "INSERT OR REPLACE INTO nav_census (server_key, song_count, last_scan) VALUES (?, ?, ?)",
             (client.server_key, *start),
         )
-    return result | {"available": len(second), "marked_missing": len(absent),
+        available = {row[0] for row in conn.execute("SELECT nav_key FROM nav_track WHERE missing = 0")}
+        marked_missing = sum(not row["missing"] and row["nav_key"] not in available for row in known)
+    return result | {"available": len(available), "marked_missing": marked_missing,
                      "server_key": client.server_key}
 
 
@@ -200,21 +202,43 @@ def _resolve(conn, client, keys, *, playlist: bool) -> tuple[list[dict], list[di
     return items, skipped
 
 
-def _preflight(client: Client, ids: Sequence[str]) -> dict[str, dict]:
-    songs = {}
-    for track_id in dict.fromkeys(ids):
-        try:
-            song = _object(client.call("getSong", id=track_id), "song")
-        except NavidromeError as error:
-            if error.code == 70:
-                raise NavidromeError("Navidrome 曲目已不可用，请重新同步") from None
+def _playable_id(song: dict) -> str:
+    if (song.get("missing", False) is not False or song.get("isVideo", False) is not False
+            or song.get("type", "music") != "music"):
+        raise NavidromeError("Navidrome 曲目无法播放，请重新同步")
+    return _song_id(song)
+
+
+def _check_recording(song, expected, *, historical=False) -> None:
+    try:
+        matches = catalog.publication_identity_matches(expected, song, historical=historical)
+    except catalog.CatalogError:
+        raise _invalid() from None
+    if not matches:
+        raise NavidromeError("Navidrome 录音与曲库版本不同，请重新同步")
+
+
+def _get_song(client, track_id, expected=None, *, allow_retired=False) -> dict | None:
+    try:
+        song = _object(client.call("getSong", id=track_id), "song")
+    except NavidromeError as error:
+        if error.code != 70:
             raise
-        if (_song_id(song) != track_id or song.get("missing", False) is not False
-                or song.get("isVideo", False) is not False
-                or song.get("type", "music") != "music"):
-            raise NavidromeError("Navidrome 曲目无法通过发布前检查，请重新同步")
-        songs[track_id] = song
-    return songs
+        if allow_retired:
+            return None
+        raise NavidromeError("Navidrome 曲目已不可用，请重新同步") from None
+    if _playable_id(song) != track_id:
+        raise _invalid()
+    if expected is not None:
+        _check_recording(song, expected, historical=track_id != expected["nav_id"])
+    return song
+
+
+def _preflight(client: Client, ids: Sequence[str], recordings=None) -> dict[str, dict]:
+    return {
+        track_id: _get_song(client, track_id, recordings[track_id] if recordings is not None else None)
+        for track_id in dict.fromkeys(ids)
+    }
 
 
 def _check_census(conn, client) -> None:
@@ -349,32 +373,54 @@ def _playlist_identity(row, client, name, expected_id=None) -> str:
     return playlist_id
 
 
-def _playlist_ids(client, name, playlist_id) -> tuple[str, ...]:
+def _playlist_entries(client, name, playlist_id) -> list[dict]:
     row = _object(client.call("getPlaylist", id=playlist_id), "playlist")
     _playlist_identity(row, client, name, playlist_id)
     entries = _rows(row, "entry")
-    if any(entry.get("missing", False) is not False or entry.get("isVideo", False) is not False
-           or entry.get("type", "music") != "music" for entry in entries):
-        raise NavidromeError("回读歌单含已失效或不可播放的录音")
-    ids = tuple(_song_id(entry) for entry in entries)
-    count = row.get("songCount", len(ids))
-    if not _nonnegative(count) or count != len(ids):
+    count = row.get("songCount", len(entries))
+    if not _nonnegative(count) or count != len(entries):
         raise NavidromeError("Navidrome 歌单曲目返回不完整")
-    return ids
+    return entries
 
 
-def _verify_receipt(client, name_key, receipt: _Receipt) -> None:
+def _verify_receipt(client, name_key, receipt: _Receipt, recordings, *, replacing=False) -> None:
     if receipt.playlist_id is None:
         raise NavidromeError("上次创建结果不确定且没有已确认的歌单 ID，请检查服务器并另用歌单名称")
+    if not all(track_id in recordings for track_id in receipt.ids):
+        raise NavidromeError("上次发布的歌单仍有曲目缺失或 ID 已复用，未覆盖")
+    if replacing:
+        _check_live_receipt(client, receipt, recordings, allow_retired=True)
+    _check_playlist_recordings(client, name_key, receipt, recordings)
+    if not replacing:
+        _check_live_receipt(client, receipt, recordings, allow_retired=False)
+        if receipt.state != "verified":
+            _check_playlist_recordings(client, name_key, receipt, recordings)
+
+
+def _check_playlist_recordings(client, name_key, receipt, recordings):
     _check_collisions(client, name_key, receipt.playlist_id)
-    if _playlist_ids(client, receipt.name, receipt.playlist_id) != receipt.ids:
+    entries = _playlist_entries(client, receipt.name, receipt.playlist_id)
+    if tuple(_playable_id(entry) for entry in entries) != receipt.ids:
         if receipt.state == "verified":
             raise NavidromeError("Navidrome 歌单已被手工修改，未覆盖")
         raise NavidromeError("上次发布结果不确定，歌单与待核验顺序不同，未覆盖")
+    for track_id, entry in zip(receipt.ids, entries):
+        expected = recordings[track_id]
+        _check_recording(entry, expected, historical=track_id != expected["nav_id"])
+
+
+def _check_live_receipt(client, receipt, recordings, *, allow_retired):
+    for track_id in dict.fromkeys(receipt.ids):
+        expected = recordings[track_id]
+        current_id = expected["nav_id"]
+        retired = track_id != current_id
+        _get_song(client, track_id, expected, allow_retired=allow_retired and retired)
+        if retired:
+            _get_song(client, current_id, expected)
 
 
 def publish(conn: sqlite3.Connection, client: Client, name: str, keys,
-            *, apply: bool = False) -> dict:
+            *, apply: bool = False, before_write: Callable[[], None] | None = None) -> dict:
     """Preview or apply a stable-key playlist using a durable receipt."""
     if not clean_text(name) or len(name) > 255 or name != name.strip():
         raise NavidromeError("歌单名称无效")
@@ -382,27 +428,36 @@ def publish(conn: sqlite3.Connection, client: Client, name: str, keys,
     if not apply:
         return _publish(conn, client, name, key, keys, apply=False)
     with _publication_lock(conn):
-        return _publish(conn, client, name, key, keys, apply=True)
+        return _publish(conn, client, name, key, keys, apply=True, before_write=before_write)
 
 
-def _publish(conn, client, name, key, keys, *, apply) -> dict:
+def _publish(conn, client, name, key, keys, *, apply, before_write=None) -> dict:
     items, skipped = _resolve(conn, client, keys, playlist=True)
-    _check_census(conn, client)
-    songs = _preflight(client, [item["nav_id"] for item in items])
-    items = _dedupe_recordings(items, skipped, songs)
-    ids = tuple(item["nav_id"] for item in items)
+    requested = tuple(item["nav_id"] for item in items)
     receipt = _receipt(conn, client, key)
     known_id = receipt.playlist_id if receipt is not None else None
     if receipt is not None and receipt.name != name:
         raise NavidromeError("歌单名称与已保存的发布回执不同")
-    if apply and receipt is not None and catalog.previous_tracks_missing(conn, client.server_key, receipt.ids):
-        raise NavidromeError("上次发布的歌单仍有曲目缺失或 ID 已复用，未覆盖")
+    recordings = catalog.publication_recordings(
+        conn, client.server_key, requested + (receipt.ids if receipt is not None else ()),
+    )
+    if any(track_id not in recordings or recordings[track_id]["nav_id"] != track_id
+           for track_id in requested):
+        raise NavidromeError("Navidrome 曲库关联已变，请重新同步")
+    _check_census(conn, client)
+    songs = _preflight(client, requested, recordings)
+    items = _dedupe_recordings(items, skipped, songs)
+    ids = tuple(item["nav_id"] for item in items)
+    writing = apply and (receipt is None or receipt.state == "verified" and receipt.ids != ids)
+    if writing:
+        _check_census(conn, client)
+        _preflight(client, ids, recordings)
     if receipt is None:
         _check_collisions(client, key, None)
     else:
         if receipt.state != "verified" and apply:
             _save_receipt(conn, client, key, _Receipt(name, known_id, "uncertain", receipt.ids))
-        _verify_receipt(client, key, receipt)
+        _verify_receipt(client, key, receipt, recordings, replacing=writing)
     result = {
         "name": name, "playlist_id": known_id, "applied": apply, "count": len(ids),
         "ids": list(ids), "items": items, "skipped": skipped, "skipped_count": len(skipped),
@@ -420,13 +475,19 @@ def _publish(conn, client, name, key, keys, *, apply) -> dict:
         raise NavidromeError("上次发布已核验，请重新执行以更新歌单")
 
     _check_census(conn, client)
-    _save_receipt(conn, client, key, _Receipt(name, known_id, "pending", ids))
+    with db.transaction(conn):
+        current, _ = _resolve(conn, client, keys, playlist=True)
+        if tuple(item["nav_id"] for item in current) != requested:
+            raise NavidromeError("预检期间音源关联已变，请重新选歌")
+        if before_write:
+            before_write()
+        _save_receipt(conn, client, key, _Receipt(name, known_id, "pending", ids))
     params = {"playlistId": known_id} if known_id is not None else {"name": name}
     try:
         created = _object(client.call("createPlaylist", **params, songId=ids), "playlist")
         known_id = _playlist_identity(created, client, name, expected_id=known_id)
         _save_receipt(conn, client, key, _Receipt(name, known_id, "pending", ids))
-        _verify_receipt(client, key, _Receipt(name, known_id, "pending", ids))
+        _verify_receipt(client, key, _Receipt(name, known_id, "pending", ids), recordings)
     except (ValueError, sqlite3.Error):
         _save_receipt(conn, client, key, _Receipt(name, known_id, "uncertain", ids))
         raise NavidromeError("Navidrome 写入结果不确定，已保存回执，歌单未获核验") from None

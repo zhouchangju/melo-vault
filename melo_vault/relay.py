@@ -16,6 +16,7 @@ import stat
 import time
 from collections import deque
 from contextlib import closing
+from datetime import UTC, datetime
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +25,8 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from . import catalog, db, relay_state
+from .mix_spec import NO_RECORDING_YEARS, MixSpec, require_text
+from .mixes import _resolve_playlists
 from .relay_state import RequestError, boolean, integer, text
 
 _STATIC = {
@@ -41,6 +44,16 @@ _TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 _BYTE_RANGE = re.compile(r"bytes=(\d{0,18})-(\d{0,18})", re.ASCII)
 _CONTENT_RANGE = re.compile(r"bytes (\d{1,18})-(\d{1,18})/(\d{1,18})", re.ASCII)
 _UNSATISFIED_RANGE = re.compile(r"bytes \*/\d{1,18}", re.ASCII)
+
+
+def _resolved_mix_spec(conn, raw):
+    validated = MixSpec.validate(raw)
+    spec = validated.json()
+    for field, ids in _resolve_playlists(conn, validated).items():
+        spec[field] = ["id:" + playlist_id for playlist_id in sorted(ids)]
+    if not spec["seed"] and spec["mode"] in {"discover", "old", "random"}:
+        spec["seed"] = datetime.now(UTC).date().isoformat()
+    return spec
 
 
 def _file_version(info):
@@ -321,6 +334,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             ("GET", "/api/home"): self._home,
             ("GET", "/api/state"): self._state,
             ("POST", "/api/mix"): self._mix,
+            ("POST", "/api/mixes/save"): self._save_mix,
             ("POST", "/api/feedback"): self._feedback,
             ("POST", "/api/sync"): self._sync,
             ("POST", "/api/transport"): self._transport,
@@ -332,6 +346,10 @@ class RelayHandler(BaseHTTPRequestHandler):
         if method == "POST" and not self.server.sessions.authorized(token, self.host):
             raise RequestError(401, "请先登录")
         with closing(db.connect(self.server.home)) as conn:
+            if path == "/api/mix" and self.server.client is not None:
+                from . import listening
+
+                listening.catch_up(conn, self.server.home, self.server.client)
             result = operation(conn, body)
         self._json(result)
 
@@ -372,10 +390,12 @@ class RelayHandler(BaseHTTPRequestHandler):
             raise RequestError(400, "请求 JSON 无效")
         return body
 
-    def _catalog(self, conn, *, playback_keys=False):
+    def _catalog(self, conn, *, playback_keys=False, tracks=None):
         client = self.server.client
+        if tracks is None:
+            tracks = catalog.tracks(conn, server_key=client.server_key if client else "")
         rows = {}
-        for track in catalog.tracks(conn):
+        for track in tracks:
             own = bool(client and track["server_key"] == client.server_key)
             if not own and not track["qq_mid"]:
                 continue
@@ -406,47 +426,91 @@ class RelayHandler(BaseHTTPRequestHandler):
         return {"tracks": len(rows), "playable": len(playable), "mixes": mixes.names(conn), "items": playable[:40]}
 
     def _mix(self, conn, body):
+        source = body.keys() & {"text", "name", "spec"}
+        if len(source) > 1 or body.keys() - {"text", "name", "spec", "limit", "playable_only"}:
+            raise RequestError(400, "请选择一种选歌条件")
+        limit = integer(body, "limit", 1, 100, default=100 if source else 20)
+        playable_only = boolean(body, "playable_only", default=False)
+        if not (source or playable_only):
+            raise RequestError(400, "请输入选歌条件或选择已保存的规则")
+        with db.transaction(conn, write=False):
+            client = self.server.client
+            tracks = catalog.tracks(conn, server_key=client.server_key if client else "")
+            rows = self._catalog(conn, tracks=tracks)
+            if not source:
+                items = [row for row in rows.values() if row["playable"]][:limit]
+                return {"items": items, "warnings": [], "scene": "", "playable_count": len(items)}
+            return self._rule_mix(conn, body, tracks, rows, limit, playable_only)
+
+    def _rule_mix(self, conn, body, tracks, rows, limit, playable_only):
         from . import mixes
 
-        by_text, by_name = "text" in body, "name" in body
-        limit = integer(body, "limit", 1, 100, default=100 if by_text or by_name else 20)
-        playable_only = boolean(body, "playable_only", default=False)
-        rows = self._catalog(conn)
-        if (by_text and by_name) or not (by_text or by_name or playable_only):
-            raise RequestError(400, "请输入选歌条件或选择已保存的规则")
-        if not by_text and not by_name:
-            items = [row for row in rows.values() if row["playable"]]
-            return {"items": items[:limit], "warnings": [], "scene": ""}
         try:
-            spec = (
-                mixes.parse(conn, text(body, "text", 500)) if by_text
-                else mixes.load(conn, text(body, "name", 120))
-            )
-            limit = min(limit, spec.get("limit", 20))
-            playable_only = playable_only or spec.get("playable_only", False)
-            spec = {**spec, "limit": limit, "playable_only": playable_only}
-            result = mixes.generate(conn, spec)
+            if "text" in body:
+                raw = mixes.parse(conn, text(body, "text", 500), tracks=tracks)
+            elif "name" in body:
+                raw = mixes.load(conn, text(body, "name", 120))
+            else:
+                raw = body["spec"]
+            spec = _resolved_mix_spec(conn, raw)
+            spec["limit"] = min(limit, spec["limit"])
+            spec["playable_only"] = playable_only or spec["playable_only"]
+            result = mixes.generate(conn, spec, tracks=tracks)
         except RequestError:
             raise
-        except ValueError:
+        except ValueError as error:
+            if str(error) == NO_RECORDING_YEARS:
+                raise RequestError(422, NO_RECORDING_YEARS) from None
             raise RequestError(422, "无法生成歌单，请检查选歌条件或规则名称") from None
         items = []
         for match in result["items"]:
             row = rows.get(match["key"])
-            if row is None or (playable_only and not row["playable"]):
+            if row is None or (spec["playable_only"] and not row["playable"]):
                 continue
             details = {}
             if not match.get("nav_id") or match["nav_id"] == row.get("nav_id"):
                 details = {key: match[key] for key in ("reasons", "score") if key in match}
             items.append(row | details)
-        return {"items": items[:limit], "warnings": result["warnings"], "scene": result["spec"].get("scene", "")}
+        items = items[:spec["limit"]]
+        playable_count = sum(row["playable"] for row in items)
+        missing = len(items) - playable_count
+        warnings = list(result["warnings"])
+        if not items and result["items"]:
+            warnings.append("当前曲库没有可用的匹配曲目")
+        return {
+            "items": items, "warnings": warnings, "scene": spec["scene"], "spec": spec,
+            "playable_count": playable_count, "can_rerank": bool(missing and not spec["playable_only"]),
+        }
+
+    def _save_mix(self, conn, body):
+        from . import mixes
+
+        if body.keys() != {"name", "spec"}:
+            raise RequestError(400, "请提供歌单名称和选歌规则")
+        try:
+            name = require_text(text(body, "name", 120), "歌单名称", maximum=120)
+        except RequestError:
+            raise
+        except ValueError:
+            raise RequestError(400, "歌单名称无效") from None
+        with db.transaction(conn):
+            try:
+                spec = _resolved_mix_spec(conn, body["spec"])
+                if name in mixes.names(conn):
+                    raise RequestError(409, "这个歌单名称已存在，请换一个名称")
+                saved = mixes.save(conn, name, spec)
+            except RequestError:
+                raise
+            except ValueError:
+                raise RequestError(422, "选歌规则无效，请重新选歌") from None
+            return saved | {"mixes": mixes.names(conn)}
 
     def _feedback(self, conn, body):
         from . import mixes
 
         key = text(body, "key", 256)
         action = text(body, "action", 16)
-        if action not in ("like", "avoid", "fit", "snooze", "reset"):
+        if action not in ("like", "dislike", "avoid", "fit", "snooze", "reset"):
             raise RequestError(400, "反馈操作无效")
         if key not in self._catalog(conn):
             raise RequestError(404, "找不到曲目")
@@ -475,19 +539,33 @@ class RelayHandler(BaseHTTPRequestHandler):
     def _state(self, conn, body):
         return relay_state.read(conn, self.server.account).public()
 
+    def _playback_lookup(self, conn, queued_ids):
+        rows = self._catalog(conn, playback_keys=True)
+        recordings = None
+
+        def lookup(key, nav_id=None):
+            nonlocal recordings
+            track = rows.get(key)
+            if not track or not track["playable"]:
+                return None
+            if nav_id is None or nav_id == track["nav_id"]:
+                return track
+            if recordings is None:
+                recordings = catalog.publication_recordings(conn, self.server.client.server_key, queued_ids)
+            recording = recordings.get(nav_id)
+            if recording is not None and recording["nav_id"] == track["nav_id"]:
+                return track
+            return None
+
+        return lookup
+
     def _transport(self, conn, body):
         request = relay_state.Transport.parse(body)
-        rows = None
-
-        def lookup(key):
-            nonlocal rows
-            if rows is None:
-                rows = self._catalog(conn, playback_keys=True)
-            return rows.get(key)
 
         with self.server.transport_lock:
-            playback, events = relay_state.apply(conn, self.server.account, request, lookup)
-            failed = False
+            playback, events = relay_state.apply(
+                conn, self.server.account, request, lambda nav_ids: self._playback_lookup(conn, nav_ids),
+            )
             for nav_id, state, position in events:
                 try:
                     self.server.client.call(
@@ -495,9 +573,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                         state=state, positionMs=position,
                     )
                 except (OSError, ValueError):
-                    failed = True
-            if failed:
-                raise _media_error()
+                    playback["reporting_warning"] = "接力状态已保存，音乐服务的播放记录上报失败。"
         return playback
 
     def _audio(self, query):
@@ -509,9 +585,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             nav_id = params.get("nav_id", [None])[0]
         except (KeyError, ValueError):
             raise RequestError(400, "音频曲目键无效") from None
-        with closing(db.connect(self.server.home)) as conn:
-            track = self._catalog(conn, playback_keys=True).get(key)
-        if not track or not track["playable"] or (nav_id is not None and track["nav_id"] != nav_id):
+        with closing(db.connect(self.server.home)) as conn, db.transaction(conn, write=False):
+            track = self._playback_lookup(conn, (nav_id,))(key, nav_id)
+        if not track:
             raise RequestError(404, "找不到可播放的曲目")
         ranges = self.headers.get_all("Range", [])
         match = _BYTE_RANGE.fullmatch(ranges[0]) if len(ranges) == 1 else None

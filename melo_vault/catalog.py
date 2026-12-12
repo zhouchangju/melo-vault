@@ -29,6 +29,15 @@ CREATE TABLE IF NOT EXISTS nav_id_history (
 """
 
 
+MAX_RECORDING_YEAR = 9999
+_NAV_RECORDING_YEAR = f"""
+CREATE TABLE IF NOT EXISTS nav_recording_year (
+    nav_key TEXT PRIMARY KEY NOT NULL REFERENCES nav_track,
+    year INTEGER NOT NULL CHECK (typeof(year) = 'integer' AND year BETWEEN 1 AND {MAX_RECORDING_YEAR})
+)
+"""
+
+
 class CatalogError(ValueError):
     """Invalid catalog input or a conflicting catalog operation."""
 
@@ -325,6 +334,9 @@ def _nav_fields(row) -> dict:
             if starred != "":
                 _timestamp(starred, "starred")
             values["starred"] = bool(starred)
+    if not values["missing"] and ("year" in row or row.get("type") == "music"):
+        year = row.get("year")
+        values["year"] = year if type(year) is int and 1 <= year <= MAX_RECORDING_YEAR else None
     if row.get("type") == "music" and not values["missing"]:
         values.setdefault("artists", "[]")
         values.setdefault("album", None)
@@ -348,35 +360,56 @@ def sync_tracks(
         raise CatalogError("Navidrome 批次含重复曲目 ID")
     with transaction(conn):
         conn.execute(_NAV_ID_HISTORY)
-        retired = {row[0] for row in conn.execute(
-            "SELECT nav_id FROM nav_id_history WHERE server_key = ?", (server_key,)
+        conn.execute(_NAV_RECORDING_YEAR)
+        history = {row["nav_id"]: row for row in conn.execute(
+            "SELECT nav_id, nav_key, recycled FROM nav_id_history WHERE server_key = ?", (server_key,)
         )}
         known = {row["nav_id"]: row for row in conn.execute(
             "SELECT * FROM nav_track WHERE server_key = ?", (server_key,)
         )}
+        by_key = {row["nav_key"]: row for row in known.values()}
         updates = {}
         for row in rows:
             nav_id = row["nav_id"]
-            if nav_id in retired:
+            historical = history.get(nav_id)
+            if historical is not None and historical["recycled"]:
                 continue
             previous = known.get(nav_id)
-            if row["missing"] and previous is not None:
-                conn.execute("UPDATE nav_track SET missing = 1 WHERE nav_key = ?", (previous["nav_key"],))
+            if row["missing"]:
+                if previous is not None:
+                    conn.execute("UPDATE nav_track SET missing = 1 WHERE nav_key = ?", (previous["nav_key"],))
+                elif historical is None:
+                    updates[nav_id] = row
                 continue
-            if previous is not None and _recycled_id(previous, row):
-                conn.execute("UPDATE nav_track SET missing = 1 WHERE nav_key = ?", (previous["nav_key"],))
+            original = previous if historical is None else by_key[historical["nav_key"]]
+            if original is not None and _recycled_id(original, row):
+                if previous is not None:
+                    conn.execute("UPDATE nav_track SET missing = 1 WHERE nav_key = ?", (previous["nav_key"],))
                 if complete:
                     conn.execute(
-                        "INSERT INTO nav_id_history VALUES (?, ?, ?, 1)",
-                        (server_key, nav_id, previous["nav_key"]),
+                        "INSERT INTO nav_id_history VALUES (?, ?, ?, 1) "
+                        "ON CONFLICT(server_key, nav_id) DO UPDATE SET recycled = 1",
+                        (server_key, nav_id, original["nav_key"]),
                     )
                 continue
-            updates[nav_id] = row
+            if historical is None or previous is not None or complete:
+                updates[nav_id] = row
 
         if complete:
-            _rebind_exact_ids(conn, server_key, known, updates)
+            _rebind_exact_ids(conn, server_key, known, history, rows, updates)
+        for nav_id in history.keys() - known.keys():
+            updates.pop(nav_id, None)
         for row in updates.values():
-            nav_key = "nav:" + _digest(_json([server_key, row["nav_id"]]))
+            previous = known.get(row["nav_id"])
+            nav_key = previous["nav_key"] if previous else "nav:" + _digest(_json([server_key, row["nav_id"]]))
+            update_year = "year" in row
+            year = row.pop("year", None)
+            if previous is not None and not update_year:
+                effective = dict(previous) | row
+                update_year = (
+                    _signature(previous) != _signature(effective)
+                    or _album_key(previous) != _album_key(effective)
+                )
             values = {"nav_key": nav_key, "server_key": server_key, "artists": "[]"} | row
             changes = ", ".join(f"{field} = excluded.{field}" for field in row if field != "nav_id")
             conn.execute(
@@ -386,8 +419,20 @@ def sync_tracks(
                 """,
                 tuple(values.values()),
             )
+            if update_year:
+                _set_recording_year(conn, nav_key, year)
         linked = _match_exact(conn) if rows else 0
     return {"synced": len(rows), "auto_linked": linked}
+
+
+def _set_recording_year(conn, nav_key, year):
+    if year is None:
+        conn.execute("DELETE FROM nav_recording_year WHERE nav_key = ?", (nav_key,))
+    else:
+        conn.execute(
+            "INSERT INTO nav_recording_year VALUES (?, ?) ON CONFLICT(nav_key) DO UPDATE SET year = excluded.year",
+            (nav_key, year),
+        )
 
 
 def _normalized(value: str) -> str:
@@ -415,25 +460,51 @@ def _album_key(row) -> str:
     return _normalized(row["album"] or "")
 
 
-def _recycled_id(previous, incoming) -> bool:
-    if not incoming.get("artists"):
+def _minor_text_edit(before: str, after: str) -> bool:
+    if before == after:
+        return True
+    words_before = re.findall(r"[^\W_]+", before)
+    words_after = re.findall(r"[^\W_]+", after)
+    if words_before and "".join(words_before) == "".join(words_after):
+        return True
+    if len(words_before) != len(words_after):
         return False
-    old_title, old_artists = _review_signature(previous)
-    new_title, new_artists = _review_signature(incoming)
-    return bool(
-        old_title != new_title and old_artists and new_artists
-        and set(old_artists).isdisjoint(new_artists)
+    changed = [(old, new) for old, new in zip(words_before, words_after) if old != new]
+    if len(changed) != 1:
+        return False
+    short, long = sorted(changed[0], key=len)
+    if len(short) < 5 or len(long) - len(short) > 1 or not (short.isalpha() and long.isalpha()):
+        return False
+    index = next((i for i, pair in enumerate(zip(short, long)) if pair[0] != pair[1]), len(short))
+    if len(short) != len(long):
+        return short[index:] == long[index + 1:]
+    return (
+        short[index + 1:] == long[index + 1:]
+        or short[index:index + 2] == long[index:index + 2][::-1]
+        and short[index + 2:] == long[index + 2:]
     )
 
 
-def _rebind_exact_ids(conn, server_key, known, updates) -> None:
-    """Keep the stable key when a census finds one exact recording under a fresh ID."""
+def _recycled_id(previous, incoming) -> bool:
+    if "artists" not in incoming:
+        return False
+    old_title, old_artists = _review_signature(previous)
+    new_title, new_artists = _review_signature(incoming)
+    return bool(old_artists and new_artists) and (
+        not _minor_text_edit(old_title, new_title)
+        or not any(_minor_text_edit(old, new) for old in old_artists for new in new_artists)
+    )
+
+
+def _rebind_exact_ids(conn, server_key, known, history, observed, updates) -> None:
+    """Keep the stable key when a census finds one exact recording under another ID."""
     old_groups, current_groups = defaultdict(list), defaultdict(list)
     for nav_id, previous in known.items():
         if nav_id not in updates:
             old_groups[_signature(previous)].append(previous)
-    for nav_id, incoming in updates.items():
+    for incoming in observed:
         if not incoming["missing"]:
+            nav_id = incoming["nav_id"]
             effective = dict(known[nav_id]) if nav_id in known else {"artists": "[]", "album": None}
             effective.update(incoming)
             current_groups[_signature(effective)].append(effective)
@@ -443,7 +514,7 @@ def _rebind_exact_ids(conn, server_key, known, updates) -> None:
             continue
         for candidate in current:
             nav_id, album = candidate["nav_id"], _album_key(candidate)
-            if not album or nav_id in known:
+            if not album or nav_id in known or nav_id not in updates:
                 continue
             previous = [row for row in old_groups[signature] if _album_key(row) in ("", album)]
             if len(previous) != 1 or _album_key(previous[0]) != album:
@@ -451,12 +522,17 @@ def _rebind_exact_ids(conn, server_key, known, updates) -> None:
             if sum(_album_key(row) in ("", album) for row in current) != 1:
                 continue
             old = previous[0]
+            historical = history.get(nav_id)
+            if historical is not None and historical["nav_key"] != old["nav_key"]:
+                continue
             conn.execute(
                 "INSERT INTO nav_id_history VALUES (?, ?, ?, 0) "
                 "ON CONFLICT(server_key, nav_id) DO NOTHING",
                 (server_key, old["nav_id"], old["nav_key"]),
             )
             row = updates.pop(nav_id)
+            if "year" in row:
+                _set_recording_year(conn, old["nav_key"], row.pop("year"))
             values = dict.fromkeys(
                 ("duration", "genre", "play_count", "last_played", "rating", "starred", "path")
             ) | row
@@ -465,26 +541,38 @@ def _rebind_exact_ids(conn, server_key, known, updates) -> None:
                          (*values.values(), old["nav_key"]))
 
 
-def previous_tracks_missing(conn: sqlite3.Connection, server_key: str, ids: tuple[str, ...]) -> bool:
-    """Check whether a previous playlist contains a known unavailable recording."""
-    unavailable = {row[0] for row in conn.execute(
-        "SELECT nav_id FROM nav_track WHERE server_key = ? AND missing = 1", (server_key,)
+def publication_recordings(conn: sqlite3.Connection, server_key: str, ids) -> dict:
+    """Resolve active IDs and their non-recycled aliases to cached Navidrome versions."""
+    wanted = set(ids)
+    active = {row["nav_id"]: row for row in conn.execute(
+        "SELECT * FROM nav_track WHERE server_key = ? AND missing = 0", (server_key,),
     )}
-    if not unavailable.isdisjoint(ids):
-        return True
-    if not conn.execute(
+    recordings = {nav_id: active[nav_id] for nav_id in wanted & active.keys()}
+    if conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nav_id_history'"
     ).fetchone():
+        by_key = {row["nav_key"]: row for row in active.values()}
+        for nav_id, nav_key, recycled in conn.execute(
+            "SELECT nav_id, nav_key, recycled FROM nav_id_history WHERE server_key = ?",
+            (server_key,),
+        ):
+            if nav_id not in wanted:
+                continue
+            if recycled or nav_key not in by_key:
+                recordings.pop(nav_id, None)
+            else:
+                recordings[nav_id] = by_key[nav_key]
+    return recordings
+
+
+def publication_identity_matches(expected, song: dict, *, historical: bool = False) -> bool:
+    """Check live identity against the cached Navidrome title, artists and album."""
+    incoming = {"artists": "[]", "album": None} | _nav_fields(song)
+    signature = _signature(expected)
+    album = _album_key(expected)
+    if historical and not (signature[1] and album):
         return False
-    unavailable = {row[0] for row in conn.execute(
-        """
-        SELECT history.nav_id FROM nav_id_history AS history
-        JOIN nav_track AS track USING (nav_key)
-        WHERE history.server_key = ? AND track.missing = 1
-        """,
-        (server_key,),
-    )}
-    return not unavailable.isdisjoint(ids)
+    return signature == _signature(incoming) and album == _album_key(incoming)
 
 
 def _match_exact(conn) -> int:
@@ -622,16 +710,17 @@ def lists(conn: sqlite3.Connection, *, history: bool = False) -> list[dict]:
     return rows if history else [row for row in rows if row["current"]]
 
 
-def _nav_details(row, recycled) -> dict:
+def _nav_details(row, recycled, years) -> dict:
     if row is None:
         return dict.fromkeys(
             ("nav_key", "server_key", "nav_id", "duration", "genre", "play_count",
-             "last_played", "rating", "starred", "path")
+             "last_played", "rating", "starred", "path", "year")
         ) | {"missing": True}
     values = {field: row[field] for field in (
         "nav_key", "server_key", "nav_id", "duration", "genre", "play_count",
         "last_played", "rating", "starred", "path", "missing",
     )}
+    values["year"] = years.get(values["nav_key"])
     values["missing"] = bool(values["missing"])
     if (values["server_key"], values["nav_id"]) in recycled:
         values["nav_id"] = None
@@ -640,14 +729,22 @@ def _nav_details(row, recycled) -> dict:
     return values
 
 
-def tracks(conn: sqlite3.Connection) -> list[dict]:
+def tracks(conn: sqlite3.Connection, *, server_key: str | None = None) -> list[dict]:
     """Return stable catalog records with current and historical memberships."""
     with transaction(conn, write=False):
         membership = defaultdict(list)
         for row in _membership_rows(conn, include_members=True):
             membership[row.pop("mid")].append(row)
 
-        nav = {row["nav_key"]: row for row in conn.execute("SELECT * FROM nav_track")}
+        rows = conn.execute("SELECT * FROM nav_track") if server_key is None else conn.execute(
+            "SELECT * FROM nav_track WHERE server_key = ?", (server_key,),
+        )
+        nav = {row["nav_key"]: row for row in rows}
+        years = {}
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nav_recording_year'"
+        ).fetchone():
+            years = dict(conn.execute("SELECT nav_key, year FROM nav_recording_year"))
         recycled = set()
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nav_id_history'"
@@ -676,7 +773,7 @@ def tracks(conn: sqlite3.Connection) -> list[dict]:
                 "qq_mid": mid,
                 "liked": any(item["liked"] for item in current),
                 "memberships": {"current": current, "history": history},
-            } | _nav_details(backend, recycled))
+            } | _nav_details(backend, recycled, years))
 
         for key in sorted(nav.keys() - set(linked.values())):
             row = nav[key]
@@ -689,7 +786,7 @@ def tracks(conn: sqlite3.Connection) -> list[dict]:
                 "qq_mid": None,
                 "liked": False,
                 "memberships": {"current": [], "history": []},
-            } | _nav_details(row, recycled))
+            } | _nav_details(row, recycled, years))
     return records
 
 

@@ -39,6 +39,14 @@ _SCHEMA = (
     CREATE INDEX IF NOT EXISTS listening_event_track_time
     ON listening_event (nav_id, timestamp_ms)
     """,
+    """
+    CREATE TABLE IF NOT EXISTS listening_log (
+        name TEXT PRIMARY KEY,
+        version TEXT NOT NULL,
+        valid INTEGER NOT NULL,
+        skipped INTEGER NOT NULL
+    )
+    """,
 )
 
 
@@ -92,6 +100,19 @@ def _open_log(path, flags):
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
+def catch_up(conn, home, client):
+    """Consume new local reports only for a backend already bound to this catalog."""
+    if not _event_paths(home):
+        return
+    servers = {r[0] for r in conn.execute("SELECT DISTINCT server_key FROM nav_track")}
+    if servers == {client.server_key} or _has_account(conn, client.server_key):
+        ingest(conn, home, client.server_key, client.username)
+
+
+def _log_version(info):
+    return json.dumps([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+
+
 def ingest(conn, home, server_key, username):
     """Import complete rows for one account in the same transaction as its binding."""
     if not _text(server_key) or not _text(username):
@@ -115,6 +136,16 @@ def ingest(conn, home, server_key, username):
                     info = os.fstat(stream.fileno())
                     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
                         raise ValueError("播放记录文件必须为当前用户拥有的普通文件")
+                    version = _log_version(info)
+                    cached = conn.execute(
+                        "SELECT valid, skipped FROM listening_log WHERE name=? AND version=?",
+                        (path.name, version),
+                    ).fetchone()
+                    if cached is not None:
+                        result["unchanged"] += cached["valid"]
+                        result["skipped"] += cached["skipped"]
+                        continue
+                    valid = skipped = 0
                     for line in stream:
                         if not line.endswith(b"\n"):
                             break
@@ -125,8 +156,10 @@ def ingest(conn, home, server_key, username):
                         except (ValueError, RecursionError):
                             event = None
                         if event is None:
+                            skipped += 1
                             result["skipped"] += 1
                             continue
+                        valid += 1
                         # Navidrome scrobble retries share a track and source timestamp.
                         identity = event[:3] if event[1] == "scrobble" else event
                         digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
@@ -136,6 +169,9 @@ def ingest(conn, home, server_key, username):
                             (digest, *event),
                         )
                         result["imported" if cursor.rowcount else "unchanged"] += 1
+                    if version == _log_version(os.fstat(stream.fileno())):
+                        conn.execute("INSERT OR REPLACE INTO listening_log VALUES (?, ?, ?, ?)",
+                                     (path.name, version, valid, skipped))
     except OSError:
         raise ValueError("无法读取本地播放记录") from None
     return result
@@ -159,31 +195,51 @@ def signals(conn, server_key):
     """Return per-track signals for the bound account; missing records carry no verdict."""
     if not _has_account(conn, server_key):
         return {}
-    return {
-        nav_id: {
-            "last_seen": _iso(last_seen),
-            "plays": plays,
-            "early_stops": early_stops,
-            "last_position_ms": last_position,
-        }
-        for nav_id, last_seen, plays, early_stops, last_position in conn.execute(
-            """
-            SELECT e.nav_id, MAX(e.timestamp_ms), SUM(e.kind = 'scrobble'),
-                   SUM(CASE WHEN e.kind = 'playback_report' AND e.state = 'stopped'
-                            AND e.position_ms > 0
-                            AND e.position_ms < MIN(e.duration_ms / 2, 240000)
-                            THEN 1 ELSE 0 END),
+    aliases = {}
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='nav_id_history' AND type='table'").fetchone():
+        aliases = dict(conn.execute("""
+            SELECT old.nav_id, current.nav_id
+            FROM nav_id_history AS old JOIN nav_track AS current USING(nav_key, server_key)
+            WHERE old.server_key=? AND old.recycled=0
+        """, (server_key,)))
+    result = {}
+    position_times = {}
+    for source, seen, plays, stops, position, position_time in conn.execute("""
+            SELECT e.nav_id,
+                   MAX(timestamp_ms) FILTER (WHERE kind != 'playback_report' OR state IN ('playing','stopped')),
+                   SUM(kind = 'scrobble'),
+                   SUM(kind = 'playback_report' AND state = 'stopped' AND position_ms > 0
+                       AND position_ms < MIN(duration_ms / 2, 240000)),
                    (SELECT p.position_ms FROM listening_event AS p
                     WHERE p.nav_id = e.nav_id AND p.position_ms IS NOT NULL
                     ORDER BY p.timestamp_ms / 1000 DESC, (p.kind = 'playback_report') DESC,
-                             p.timestamp_ms DESC, p.rowid DESC
-                    LIMIT 1)
-            FROM listening_event AS e
-            GROUP BY e.nav_id
-            ORDER BY e.nav_id
-            """
-        )
-    }
+                             p.timestamp_ms DESC, p.rowid DESC LIMIT 1),
+                   MAX(timestamp_ms) FILTER (WHERE position_ms IS NOT NULL)
+            FROM listening_event AS e GROUP BY e.nav_id
+    """):
+        nav_id = aliases.get(source, source)
+        entry = result.setdefault(nav_id, {
+            "last_seen": None, "plays": 0, "early_stops": 0,
+            "last_position_ms": None, "early_stop_times": [],
+        })
+        if seen is not None and (entry["last_seen"] is None or _iso(seen) > entry["last_seen"]):
+            entry["last_seen"] = _iso(seen)
+        entry["plays"] += plays
+        entry["early_stops"] += stops or 0
+        if position is not None and position_time > position_times.get(nav_id, -1):
+            entry["last_position_ms"] = position
+            position_times[nav_id] = position_time
+
+    for source, stopped in conn.execute("""
+        SELECT nav_id, timestamp_ms FROM listening_event
+        WHERE kind = 'playback_report' AND state = 'stopped' AND position_ms > 0
+          AND position_ms < MIN(duration_ms / 2, 240000)
+        ORDER BY timestamp_ms DESC
+    """):
+        times = result[aliases.get(source, source)]["early_stop_times"]
+        if len(times) < 3:
+            times.append(_iso(stopped))
+    return result
 
 
 def history(conn, server_key, *, limit=50):
