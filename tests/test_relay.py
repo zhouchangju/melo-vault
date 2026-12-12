@@ -315,6 +315,24 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(status, 502)
             self.assertNotIn(_BACKEND_PASSWORD, str(body))
 
+    def test_last_track_sends_one_final_stop_instead_of_a_pause(self):
+        token = self.login()
+        self.assertEqual(self.transport(token, "load")[0], 200)
+        self.assertEqual(self.transport(token, "update", epoch=1, position_ms=200)[0], 200)
+        self.assertEqual(self.transport(
+            token, "update", epoch=1, seq=2, playing=True, ended=True, position_ms=10000,
+        )[0], 400)
+        for seq in (2, 3):
+            status, _, state = self.transport(
+                token, "update", epoch=1, seq=seq, playing=False, ended=True, position_ms=10000,
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(state["playing"])
+        self.assertEqual(self.transport(token, "load", epoch=1)[0], 200)
+        reports = [(p["state"], p["positionMs"]) for method, p in self.upstream.calls
+                   if method == "reportPlayback"]
+        self.assertEqual(reports, [("starting", 200), ("playing", 200), ("stopped", 10000)])
+
     def test_duplicate_queue_handoff_fences_and_persists(self):
         first = self.login()
         second = self.login()

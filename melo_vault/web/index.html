@@ -30,8 +30,21 @@
       <section id="player" class="player" aria-labelledby="now-title">
         <div id="cover" class="cover">
           <svg viewBox="0 0 480 460" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+            <defs>
+              <linearGradient id="cover-light" x2=".85" y2="1">
+                <stop stop-color="#fff" stop-opacity=".36"/>
+                <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+              </linearGradient>
+              <linearGradient id="cover-shade" x2=".2" y2="1">
+                <stop stop-color="#14243d" stop-opacity="0"/>
+                <stop offset="1" stop-color="#14243d" stop-opacity=".26"/>
+              </linearGradient>
+              <clipPath id="sun-clip"><circle cx="261" cy="190" r="124"/></clipPath>
+            </defs>
             <rect width="480" height="460" class="sky"/>
+            <rect width="480" height="460" fill="url(#cover-light)"/>
             <circle cx="261" cy="190" r="124" class="sun"/>
+            <path class="sun-lines" clip-path="url(#sun-clip)" d="M136 201h250m-250 9h250m-250 10h250m-250 11h250m-250 12h250m-250 14h250"/>
             <g class="grooves">
               <circle cx="261" cy="190" r="137"/><circle cx="261" cy="190" r="151"/>
               <circle cx="261" cy="190" r="165"/><circle cx="261" cy="190" r="179"/>
@@ -41,29 +54,31 @@
             <path class="ridge-far" d="M0 290 84 252l58-28 86 37 52-42 53 19 69-50 78 43v229H0z"/>
             <path class="ridge-mid" d="m0 336 103-48 57 13 44-20 53 22 83-46 66 28 74-7v182H0z"/>
             <path class="ridge-near" d="m0 365 63-13 65 21 99-30 76 17 58-24 119 20v104H0z"/>
+            <rect width="480" height="460" fill="url(#cover-shade)"/>
             <path class="water" d="M0 408h480M0 424h480M0 440h480M0 456h480"/>
             <path class="corner" d="M22 55V22h33m370 0h33v33M22 405v33h33m370 0h33v-33"/>
           </svg>
         </div>
         <div id="playback" hidden>
           <div class="now">
-            <p class="overline">正在播放</p>
-            <h1 id="now-title">还没有播放队列</h1>
+            <p id="now-status" class="overline" hidden></p>
+            <h1 id="now-title">开始听歌</h1>
             <p id="now-artists" class="muted" hidden></p>
           </div>
-          <div class="timeline">
+          <button id="start" type="button" class="primary start" hidden><svg aria-hidden="true"><use href="#icon-play"/></svg><span id="start-label">播放可播曲目</span></button>
+          <div id="timeline" class="timeline" hidden>
             <input id="seek" type="range" min="0" max="0" step="1" value="0" aria-label="播放进度" disabled>
             <div class="times"><span id="elapsed">0:00</span><span id="duration">–:––</span></div>
           </div>
-          <div class="transport">
+          <div id="transport" class="transport" hidden>
             <button id="shuffle" type="button" class="icon-button" title="随机播放" aria-label="随机播放" aria-pressed="false" disabled><svg aria-hidden="true"><use href="#icon-shuffle"/></svg></button>
             <button id="prev" type="button" class="icon-button" title="上一首" aria-label="上一首" disabled><svg aria-hidden="true"><use href="#icon-prev"/></svg></button>
             <button id="play" type="button" class="icon-button play-button" title="播放" aria-label="播放" disabled><svg aria-hidden="true"><use href="#icon-play"/></svg></button>
             <button id="next" type="button" class="icon-button" title="下一首" aria-label="下一首" disabled><svg aria-hidden="true"><use href="#icon-next"/></svg></button>
             <button id="repeat" type="button" class="quiet repeat" title="循环方式" disabled>不循环</button>
           </div>
-          <div class="relay">
-            <p id="owner" class="muted">点一首歌开始听</p>
+          <div id="relay" class="relay" hidden>
+            <p id="owner" class="muted"></p>
             <button id="claim" type="button" class="primary" hidden>接到这里</button>
           </div>
           <p id="player-status" class="notice" role="status" hidden></p>
@@ -88,7 +103,7 @@
       <section id="selection" class="selection" aria-labelledby="pick-title" hidden>
         <h2 id="pick-title">想听什么？</h2>
         <form id="mix-form" class="mix-form">
-          <input id="request" name="text" type="text" placeholder="例如：下班路上听，轻一点" aria-label="用一句话选歌" maxlength="300" required>
+          <input id="request" name="text" type="text" placeholder="来五首适合跑步的歌" aria-label="用一句话选歌" maxlength="300" required>
           <button id="generate" type="submit" class="primary">选歌</button>
         </form>
         <div class="library-actions">

@@ -1,45 +1,42 @@
-# Run Navidrome on a Mac
+# 在 Mac 上运行 Melo
 
-Use Python 3.12 and run `python3.12 -m melo_vault` from the repository, or use the installed `melo` command. Set `MELO_HOME` to select a library directory. The default is `~/.melo-vault`. An explicit `--home PATH` before the command takes precedence.
+使用已安装的 `melo`，或在源码目录运行 `python3.12 -m melo_vault`。数据目录默认是 `~/.melo-vault`。可以设置 `MELO_HOME`，或在子命令前用 `melo --home PATH` 指定目录。
 
-## Start an existing installation
+## 重启后开始听
 
-Run these commands as the Mac user with the active graphical login session.
+登录 Mac 图形会话后运行 `melo up --open`。命令按需启动 Navidrome，用本机播放器账号验证连接，再启动接力服务。接力页就绪后会打开 `http://127.0.0.1:4534`。只需启动服务时运行 `melo up`。
 
-```sh
-melo server status
-melo server start
-```
+- `melo doctor` 检查两个服务、私有配置和本机响应。`melo --json doctor` 的 `ok` 表示两个服务均已就绪。
+- `melo down` 核对本地配置和已加载任务的身份，随后卸载接力服务与 Navidrome。
+- `melo server status`、`start`、`stop`、`restart` 单独管理 Navidrome。其本机控制台为 `http://127.0.0.1:4533`。
 
-`start` bootstraps the private LaunchAgent when needed and starts it on demand. Open the local console at `http://127.0.0.1:4533`. `status` reports the LaunchAgent state. Use the console to verify the web server is ready.
+两个 LaunchAgent 配置都保存在 `runtime/`，由命令按需加载。接力服务使用运行 `melo` 的 Python 路径，包含可编辑安装所用的虚拟环境。启动失败时，可以在 Mac 上查看 `runtime/log/navidrome.log` 和 `runtime/log/relay.log`。
 
-`melo server stop` unloads the LaunchAgent. `melo server restart` restarts its process. To apply changes to the LaunchAgent plist, run `stop` and then `start`. If launchd reports an error, check `runtime/log/navidrome.log` locally. The CLI checks the registered plist path, binary, and arguments before controlling a loaded service.
+## 首次配置
 
-## Install a new runtime
-
-1. Download the official Apple Silicon release archive. From its download directory, verify the archive before extracting it. Use the [Navidrome v0.65.0 release assets](https://github.com/navidrome/navidrome/releases/expanded_assets/v0.65.0).
+1. 下载适用于 Apple Silicon 的 Navidrome 归档。校验后解压。[Navidrome v0.65.0 发布文件](https://github.com/navidrome/navidrome/releases/expanded_assets/v0.65.0)
 
    ```sh
-   printf '%s\n' 'f3a4adaa00c983876dff05eca9565a2cf603d067a80d8d5f01fe96af269c8243  navidrome_0.65.0_darwin_arm64.tar.gz' | shasum -a 256 -c
+   printf '%s\n' 'f3a4adaa00c983876dff05eca9565a2cf603d067a80d8d5f01fe96af269c8243  navidrome_0.65.0_darwin_arm64.tar.gz' |
+     shasum -a 256 -c && tar -xzf navidrome_0.65.0_darwin_arm64.tar.gz
    ```
 
-2. After you see `OK`, extract the archive and provision the runtime. Use the absolute path to the extracted executable and the directory with your music.
+2. 指定 Navidrome 程序和音乐目录，配置本机服务。
 
    ```sh
-   tar -xzf navidrome_0.65.0_darwin_arm64.tar.gz
    export MELO_HOME="$HOME/.melo-vault"
    melo server setup --binary "$PWD/navidrome" --music "$HOME/Music"
    melo server start
    ```
 
-   Setup refuses existing runtime or client configuration files. It creates `navidrome.json` and a private `runtime/` with the binary, loopback-only TOML, LaunchAgent plist, data directory, log, and local connection URL. The plist stays in the runtime directory. Its arguments are the absolute binary path, `--configfile`, and the absolute TOML path. The job runs on request in `gui/<uid>` and the CLI can load it again after a new login. For configuration keys, see the [Navidrome configuration reference](https://www.navidrome.org/docs/usage/configuration/options/).
+   `setup` 创建 `navidrome.json`、私有运行目录和独立随机的 `listener.password`。接力口令文件权限为 `0600`。旧安装缺少接力口令时，`melo up` 会补建。[Navidrome 配置参考](https://www.navidrome.org/docs/usage/configuration/options/)
 
-3. Open `http://127.0.0.1:4533` and create the Navidrome owner account. Store the owner credential in your password manager. In the Navidrome user settings, create the standard user `melo` with a distinct password and grant it access to the music library.
+3. 打开 `http://127.0.0.1:4533`，创建 Navidrome 管理员。将其口令保存到密码管理器。在 Navidrome 中创建普通用户 `melo`，使用单独的口令并授予曲库访问权限。
 
-4. From an interactive terminal, save the `melo` password to the private file used by Melo Vault. The prompt hides input and the destination must be new.
+4. 在交互式终端保存普通用户 `melo` 的口令。输入时隐藏口令，文件已存在时命令会退出。
 
    ```sh
-   python3.12 - <<'PY'
+   python3.12 - <<'PYCODE'
    import getpass
    import os
    from pathlib import Path
@@ -51,11 +48,18 @@ melo server start
    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
    with os.fdopen(fd, "w", encoding="utf-8") as output:
        output.write(password + "\n")
-   PY
+   PYCODE
    ```
 
-## Connect a player
+5. 运行 `melo up --open`。用 `melo connect --relay --copy-password` 复制听众口令，再粘贴到接力页登录。
 
-Run `melo connect` to show the private access address and the `melo` username. On an installation with a private Tailscale TCP forwarder, put its HTTP or HTTPS origin in `runtime/private.url`. Keep the Navidrome console bound to loopback. Use the origin shown by `connect` as the player's Subsonic server URL.
+## 在其他设备上连接
 
-Run `melo connect --copy-password` to copy the playback password to the Mac clipboard for pasting into the player. The clipboard receives the content of `runtime/player.password`. Keep any existing `runtime/admin.password` for local owner use.
+已有 Tailscale 私网 TCP 转发时，在 `runtime/private.url` 填写 Navidrome 的私网地址，例如 `http://100.77.22.11:4533`。本机的两个服务都绑定回环地址。远端设备通过已有的端口转发连接。
+
+| 用途 | 查看地址 | 复制口令 |
+| --- | --- | --- |
+| JellyBox 等客户端 | `melo connect` 显示播放器地址和用户名 `melo` | `melo connect --copy-password` |
+| 浏览器接力 | `melo connect --relay` 显示本机地址和对应的 Tailscale `4534` 地址 | `melo connect --relay --copy-password` |
+
+播放器口令保存在 `runtime/player.password`，听众口令保存在 `listener.password`。两个命令只将各自的口令写入剪贴板。

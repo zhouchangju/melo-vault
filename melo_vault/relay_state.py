@@ -93,12 +93,16 @@ class Transport:
     repeat: str = "off"
     shuffle: bool = False
     seq: int = 0
+    ended: bool = False
 
     @classmethod
     def parse(cls, body):
         action = text(body, "action", 16)
         if action not in ("load", "claim", "update"):
             raise RequestError(400, "播放操作无效")
+        ended = boolean(body, "ended", default=False)
+        if ended and (action != "update" or boolean(body, "playing")):
+            raise RequestError(400, "播放结束时不能同时标记为播放中")
         common = (
             action, text(body, "device", 128), text(body, "label", 80, empty=True),
             integer(body, "epoch"),
@@ -119,7 +123,7 @@ class Transport:
             raise RequestError(400, "循环方式无效")
         return cls(
             *common, keys, integer(body, "index"), integer(body, "position_ms"),
-            boolean(body, "playing"), repeat, boolean(body, "shuffle"), seq,
+            boolean(body, "playing"), repeat, boolean(body, "shuffle"), seq, ended,
         )
 
 
@@ -151,6 +155,8 @@ def _apply(playback, request, lookup):
         items = [_playable(lookup, key) for key in request.keys]
     if request.index >= len(items):
         raise RequestError(422, "播放位置超出队列")
+    if request.ended and request.index != playback.index:
+        raise RequestError(409, "结束事件与当前曲目不符", state=playback.public())
 
     events = []
     previous_position = playback.position_ms
@@ -181,6 +187,10 @@ def _apply(playback, request, lookup):
             events.append((nav_id, "starting", request.position_ms))
         playback.reported_id, playback.reported_playing = nav_id, True
         events.append((nav_id, "playing", request.position_ms))
+    elif request.ended and playback.reported_id:
+        events.append((playback.reported_id, "stopped", request.position_ms))
+        playback.reported_id = ""
+        playback.reported_playing = False
     elif playback.reported_playing:
         events.append((playback.reported_id, "paused", request.position_ms))
         playback.reported_playing = False

@@ -91,6 +91,7 @@ function setScreen(ready) {
 
 function showLogin(message = "") {
   const wasSignedIn = signedIn;
+  signedIn = false;
   if (wasSignedIn) {
     ++session;
     stopLocal(true);
@@ -112,12 +113,10 @@ function showLogin(message = "") {
     renderResults();
     renderPlayer();
   }
-  signedIn = false;
   setScreen(false);
   byId("checking").hidden = true;
   byId("login-form").hidden = false;
   notice("login-status", message);
-  if (wasSignedIn) byId("password").focus();
 }
 
 async function enter(data) {
@@ -148,29 +147,25 @@ byId("login-form").addEventListener("submit", async (event) => {
     byId("password").value = "";
     await request("/api/login", { password }, { signIn: true });
     await connect();
-    if (signedIn) byId("request").focus();
   } catch (error) {
     notice("login-status", error.message);
-    byId("password").focus();
   } finally {
     button.disabled = false;
   }
 });
 
 byId("logout").addEventListener("click", async () => {
-  byId("logout").disabled = true;
-  const currentSession = session;
+  const login = byId("login");
+  login.disabled = true;
+  const saved = saveOnExit();
+  showLogin();
   try {
-    if (owns()) {
-      audio.pause();
-      await report();
-    }
+    await saved;
     await request("/api/logout", {});
-    if (currentSession === session) showLogin();
   } catch (error) {
-    if (signedIn) notice("library-status", error.message);
+    notice("login-status", error.message);
   } finally {
-    byId("logout").disabled = false;
+    login.disabled = false;
   }
 });
 
@@ -238,12 +233,18 @@ function renderResults() {
 
 function renderResultControls() {
   const playingKey = state.items[state.index]?.key;
-  byId("play-all").disabled = !!pending || !stateAvailable || !proposal.items.some((item) => item.playable);
+  const playable = proposal.items.some((item) => item.playable);
+  const blocked = !!pending || !stateAvailable;
+  const start = byId("start");
+  start.hidden = !!state.items.length || (!playable && !home.playable);
+  start.disabled = blocked;
+  byId("start-label").textContent = playable ? "播放可播曲目" : "查看可播曲目";
+  byId("play-all").disabled = blocked || !playable;
   for (const row of byId("results").children) {
     if (row.dataset.key === playingKey) row.setAttribute("aria-current", "true");
     else row.removeAttribute("aria-current");
     const action = row.querySelector("button[data-play-key]");
-    if (action) action.disabled = !!pending || !stateAvailable;
+    if (action) action.disabled = blocked;
   }
 }
 
@@ -434,7 +435,14 @@ function renderPlayer() {
   const playing = isPlaying();
   const local = owns();
   const busy = !!pending;
-  byId("now-title").textContent = item?.title || "还没有播放队列";
+  byId("player").dataset.ready = signedIn;
+  byId("player").dataset.queued = !!item;
+  byId("now-title").textContent = item?.title || "开始听歌";
+  const status = busy ? "正在切换…" : (local ? playing : state.playing) ? "正在播放" : "已暂停";
+  notice("now-status", item ? status : "");
+  byId("timeline").hidden = !item;
+  byId("transport").hidden = !item || !local;
+  byId("relay").hidden = !item;
   const artists = item?.artists.join("、") || "";
   notice("now-artists", artists);
   const key = item?.key || "";
@@ -455,9 +463,7 @@ function renderPlayer() {
   byId("shuffle").setAttribute("aria-pressed", state.shuffle);
   byId("claim").hidden = !item || local;
   byId("claim").disabled = busy || !stateAvailable;
-  byId("owner").textContent = !item ? "点一首歌开始听"
-    : local ? "当前设备" : state.label
-      ? `${state.label}${state.playing ? "正在听" : "的播放进度"}` : "可以接着听";
+  byId("owner").textContent = local ? "当前设备" : state.label || "可以接着听";
   renderTimeline();
   renderQueue();
   renderResultControls();
@@ -504,8 +510,10 @@ function useSnapshot(snapshot, source) {
     seq = 0;
     if (source !== "grant") {
       const lost = owns();
-      stopLocal(true);
-      if (lost) notice("player-status", "播放已切换到另一台设备。");
+      if (lost) {
+        stopLocal(true);
+        notice("player-status", "播放已切换到另一台设备。");
+      }
     }
   }
   state = snapshot;
@@ -586,19 +594,18 @@ function report() {
   return update.work;
 }
 
-function startGesture(item, muted = true) {
+function startPlayback(item) {
   positionTarget = null;
   media?.cancel();
+  audio.muted = true;
   const source = "/api/audio?key=" + encodeURIComponent(item.key);
   if (audio.getAttribute("src") !== source || audio.error) {
     audio.src = source;
   }
-  audio.muted = muted;
   let cancel = () => {};
   const token = { key: item.key, cancel: () => cancel(), phase: "arming", failed: false };
   media = token;
-  // Invoke play in the gesture. The element stays muted until the server grants control
-  // and the returned seek point has been applied.
+  // Keep the track muted until the seek finishes.
   token.started = new Promise((resolve) => {
     const timer = window.setTimeout(() => resolve(false), 10_000);
     const finish = (ok) => {
@@ -633,10 +640,12 @@ function startGesture(item, muted = true) {
 
 function setPosition(ms) {
   const duration = Number.isFinite(audio.duration) ? audio.duration : Infinity;
-  audio.currentTime = Math.min(duration, Math.max(0, ms / 1000));
+  const time = Math.min(duration, Math.max(0, ms / 1000));
+  if (media) media.seekedToEnd = time === duration;
+  audio.currentTime = time;
 }
 
-async function finishGesture(token, position) {
+async function finishPlayback(token, position) {
   if (!token || media !== token || !owns() || pageHidden || token.key !== track()?.key) return false;
   positionTarget = { ms: position };
   let ready = !token.failed && await token.waitFor(["loadedmetadata"], () => audio.readyState >= 1);
@@ -661,10 +670,10 @@ async function localPlay(index, position = 0) {
   const task = { remote: false };
   pending = task;
   state = { ...state, index, position_ms: position };
-  const token = startGesture(track());
+  const token = startPlayback(track());
   notice("player-status");
   renderPlayer();
-  const ok = await finishGesture(token, position);
+  const ok = await finishPlayback(token, position);
   if (pending !== task) return;
   pending = null;
   if (owns() && epoch === state.epoch && !pageHidden) {
@@ -676,36 +685,47 @@ async function localPlay(index, position = 0) {
   }
 }
 
-async function remotePlay(action, fields, item, { preserveAudio = false } = {}) {
-  if (!signedIn || !stateAvailable || pending || pageHidden || !item) return;
+async function remotePlay(action, fields, { preserveAudio = false } = {}) {
+  if (!signedIn || !stateAvailable || pending || pageHidden) return;
   const currentSession = session;
   const epoch = state.epoch;
   const task = { remote: true };
   pending = task;
-  const token = preserveAudio ? media : startGesture(item);
+  if (!preserveAudio) {
+    if (owns()) state = { ...state, position_ms: readPosition(), playing: false };
+    stopLocal(true);
+    // WebKit grants playback permission to this element during the click.
+    // It has no source until the grant identifies the track.
+    audio.play().catch(() => {});
+  }
   notice("player-status");
   renderPlayer();
   try {
-    const snapshot = await serialize(() => {
+    const snapshot = await serialize(async () => {
       if (currentSession !== session || pageHidden || epoch !== state.epoch) return null;
-      return transport(action, epoch, fields);
+      if (action !== "claim") return transport(action, epoch, fields);
+      const fresh = await request("/api/state");
+      if (currentSession !== session || pageHidden || !useSnapshot(fresh, "poll")) return null;
+      return transport("claim", fresh.epoch, fields);
     });
     if (currentSession !== session) return;
     if (!snapshot || !useSnapshot(snapshot, "grant") || !owns()) {
-      if (media === token) stopLocal();
+      if (!preserveAudio) stopLocal();
+      if (!pageHidden && !owns()) notice("player-status", "播放已切换到另一台设备。");
       return;
     }
     if (!preserveAudio) {
       if (pageHidden) {
         stopLocal();
         saveOnExit();
-      } else if (!await finishGesture(token, snapshot.position_ms) && owns() && !pageHidden) {
+      } else if (!await finishPlayback(startPlayback(track()), snapshot.position_ms)
+        && owns() && state.epoch === snapshot.epoch && !pageHidden) {
         playFailure();
       }
     }
   } catch (error) {
     if (currentSession === session) {
-      if (!preserveAudio && media === token) stopLocal();
+      if (!preserveAudio) stopLocal();
       handleTransportError(error);
     }
   } finally {
@@ -743,7 +763,7 @@ function playProposal(proposedIndex) {
   remotePlay("load", {
     keys: order.map((candidate) => candidate.key), index: start, position_ms: 0,
     playing: false, repeat: state.repeat, shuffle: state.shuffle,
-  }, order[start]);
+  });
 }
 
 function pause() {
@@ -782,7 +802,11 @@ function seekTo(ms) {
 }
 
 byId("play-all").addEventListener("click", () => playProposal());
-byId("claim").addEventListener("click", () => remotePlay("claim", {}, track()));
+byId("start").addEventListener("click", () => {
+  if (proposal.items.some((item) => item.playable)) playProposal();
+  else byId("catalog").click();
+});
+byId("claim").addEventListener("click", () => remotePlay("claim", {}));
 byId("play").addEventListener("click", () => {
   if (isPlaying()) pause();
   else localPlay(state.index, audio.ended ? 0 : readPosition());
@@ -808,7 +832,7 @@ byId("shuffle").addEventListener("click", () => {
   const order = [...state.items.slice(0, afterCurrent), ...shuffled(state.items.slice(afterCurrent))];
   remotePlay("load", {
     ...playbackFields(), keys: order.map((item) => item.key), shuffle,
-  }, track(), { preserveAudio: true });
+  }, { preserveAudio: true });
 });
 
 byId("seek").addEventListener("input", (event) => {
@@ -839,14 +863,33 @@ audio.addEventListener("pause", () => {
     report();
   }
 });
-audio.addEventListener("ended", () => {
-  if (!owns() || pending) return;
-  if (state.repeat === "one") localPlay(state.index);
-  else if (state.index < state.items.length - 1 || state.repeat === "all") move(state.index + 1);
-  else {
+audio.addEventListener("ended", async () => {
+  if (!owns() || pending || pageHidden || media?.phase !== "active" || !audio.ended) return;
+  if (media.seekedToEnd) {
     renderPlayer();
     report();
+    return;
   }
+  const epoch = state.epoch;
+  const task = { remote: false, ending: null };
+  const fields = {
+    ...playbackFields(false), ended: true, position_ms: Math.round(audio.duration * 1000),
+  };
+  pending = task;
+  renderPlayer();
+  task.ending = serialize(async () => {
+    if (pending !== task || !owns() || state.epoch !== epoch) return;
+    await transport("update", epoch, { ...fields, seq: ++seq }, { keepalive: true });
+  }).catch((error) => {
+    if (pending === task && state.epoch === epoch && !pageHidden) handleTransportError(error);
+  });
+  await task.ending;
+  if (pending !== task) return;
+  pending = null;
+  renderPlayer();
+  if (!owns() || state.epoch !== epoch || pageHidden) return;
+  if (state.repeat === "one") localPlay(state.index);
+  else if (state.index < state.items.length - 1 || state.repeat === "all") move(state.index + 1);
 });
 audio.addEventListener("error", () => {
   if (!media || !audio.error) return;
@@ -861,9 +904,10 @@ audio.addEventListener("error", () => {
 
 function saveOnExit() {
   if (!owns()) return;
+  if (pending?.ending) return pending.ending;
   const fields = playbackFields(false);
   audio.pause();
-  transport("update", state.epoch, { ...fields, seq: ++seq }, { keepalive: true }).catch(() => {});
+  return transport("update", state.epoch, { ...fields, seq: ++seq }, { keepalive: true }).catch(() => {});
 }
 
 window.addEventListener("pagehide", () => {

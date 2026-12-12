@@ -149,5 +149,22 @@ class BrowserPlaybackTest(unittest.TestCase):
         desktop.locator('[data-action="reset"]').first.click()
         desktop.get_by_text("已清除偏好", exact=True).wait_for(state="visible")
         desktop.click("#logout")
-        self.assertTrue(desktop.locator("#login-form").is_visible())
+        desktop.locator("#login-form").wait_for(state="visible")
+        self.assertEqual(self.errors, [])
+
+    def test_last_song_finishes_and_is_counted_once(self):
+        page = self.page(self.chromium)
+        page.locator("[data-play-key]").last.click()
+        self.playing(page)
+        page.evaluate("""() => {
+            const seek = document.getElementById('seek');
+            seek.value = '11200';
+            seek.dispatchEvent(new Event('change'));
+        }""")
+        wait_for(page, "document.querySelector('#audio').ended")
+        wait_for(page, "async () => !(await (await fetch('/api/state')).json()).playing")
+        client = navidrome.Client.from_home(self.home)
+        self.assertEqual(navidrome.now_playing(client)["count"], 0)
+        rows = client.call("search3", query="")["searchResult3"]["song"]
+        self.assertEqual(sum(row.get("playCount", 0) for row in rows), 1)
         self.assertEqual(self.errors, [])
