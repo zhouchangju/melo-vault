@@ -192,18 +192,38 @@ def register(subparsers) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = Parser(prog="melo", description="Melo Vault 个人音乐曲库")
-    parser.add_argument("--home", type=Path, metavar="PATH", help="曲库数据目录")
-    parser.add_argument("--json", action="store_true", help="以 JSON 输出")
-    register(parser.add_subparsers(required=True))
-    args = parser.parse_args(argv)
+    from . import listening, mixes, navidrome, relay, runtime
 
     try:
-        home = args.home if args.home is not None else Path(os.environ.get("MELO_HOME") or "~/.melo-vault")
-        with closing(db.connect(home)) as conn:
-            result = args.handler(args, conn)
+        parser = Parser(prog="melo", description="Melo Vault 个人音乐曲库")
+        parser.add_argument("--home", type=Path, metavar="PATH", help="曲库数据目录")
+        parser.add_argument("--json", action="store_true", help="以 JSON 输出")
+        commands = parser.add_subparsers(required=True)
+        register(commands)
+        for module in (navidrome, mixes, listening, runtime, relay):
+            module.register(commands)
+        args = parser.parse_args(argv)
+
+        home = args.home or Path(os.environ.get("MELO_HOME") or "~/.melo-vault")
+        try:
+            args.home = Path(os.path.abspath(home.expanduser()))
+        except RuntimeError:
+            raise ValueError("无法展开曲库数据目录。") from None
+        if getattr(args, "requires_db", True):
+            with closing(db.connect(args.home)) as conn:
+                result = args.handler(args, conn)
+        else:
+            result = args.handler(args, None)
         renderer = getattr(args, "renderer", None)
-        print(_json(result) if args.json or renderer is None else renderer(result))
+        print(_json(result) if args.json or renderer is None else renderer(result), flush=True)
+    except BrokenPipeError:
+        if sys.stdout is sys.__stdout__:
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), sys.stdout.fileno())
+        return 1
+    except KeyboardInterrupt:
+        print("已取消。", file=sys.stderr)
+        return 130
     except ValueError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
