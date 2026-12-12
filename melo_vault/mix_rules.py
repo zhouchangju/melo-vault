@@ -7,7 +7,7 @@ from .mix_spec import SCENES, normalize
 
 INSTRUMENTAL = frozenset({"instrumental", "纯音乐", "器乐", "器乐曲", "无人声"})
 _AMBIENT = frozenset({"ambient", "氛围", "轻音乐", "lo-fi", "lofi"})
-_STEADY = _AMBIENT | {"舒缓", "安静", "平稳", "平静", "助眠", "steady", "chillout"}
+_STEADY = _AMBIENT | {"舒缓", "安静", "平稳", "平静", "助眠", "轻柔", "steady", "chillout"}
 _ENERGIZING = frozenset({
     "edm", "dance", "电子舞曲", "舞曲", "运动", "健身", "提神", "热血", "高能量", "energizing",
 })

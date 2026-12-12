@@ -259,6 +259,30 @@ class CatalogTest(unittest.TestCase):
         catalog.set_match(self.conn, "confirm", "mid-a", key)
         self.assertEqual(self.track()["match"]["reason"], "manual_confirm")
 
+    def test_replaced_recording_is_not_returned_as_the_old_qq_version(self):
+        self.import_snapshot()
+        original = self.sync()
+        self.assertEqual(self.track()["nav_key"], original)
+        self.sync(child(title="同一首歌（现场版）"))
+        self.assertTrue(self.track()["missing"])
+        self.assertIsNone(self.track()["nav_id"])
+        self.assertEqual(self.track()["match"]["status"], "review")
+        self.assertEqual(self.track()["match_history"][-1]["reason"], "metadata_changed")
+        self.sync(child())
+        self.assertEqual(self.track()["nav_key"], original)
+        catalog.set_match(self.conn, "confirm", "mid-a", original)
+        self.sync(child(album="现场专辑"))
+        self.assertEqual(self.track()["match"]["status"], "confirm")
+
+    def test_later_qq_revision_rechecks_an_automatic_link(self):
+        self.import_snapshot()
+        self.sync()
+        self.import_snapshot(snapshot(
+            "revision", when="2026-04-01T00:00:00Z", songs=[song(album="重新录制")],
+        ))
+        self.assertEqual(self.track()["source"], "qq")
+        self.assertEqual(self.track()["match"]["status"], "review")
+
     def test_full_child_clears_zero_feedback_and_invalid_batch_does_not_update(self):
         first = self.sync(child(type="music", playCount=3, userRating=5, starred=True))
         self.sync(child(type="music"))
@@ -267,6 +291,16 @@ class CatalogTest(unittest.TestCase):
         with self.assertRaises(catalog.CatalogError):
             catalog.sync_tracks(self.conn, "local", [child(userRating=4), child("bad", played=False)])
         self.assertEqual(self.track(first)["rating"], 0)
+
+    def test_full_update_without_album_cannot_keep_a_stale_automatic_match(self):
+        self.import_snapshot()
+        key = self.sync(child(type="music", duration=100, path="original.flac", genre="Rock"))
+        row = child(type="music")
+        del row["album"]
+        self.sync(row)
+        self.assertIsNone(self.track()["nav_id"])
+        self.assertEqual(self.track(key)["source"], "navidrome")
+        self.assertIsNone(self.track(key)["path"])
 
     def cli(self, *args, json_mode=True):
         command = [sys.executable, "-m", "melo_vault"]

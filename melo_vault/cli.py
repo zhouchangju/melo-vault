@@ -137,7 +137,8 @@ def _render_show(track):
             for row in track["qq_observations"]
         )
     for event in track["match_history"]:
-        lines.append(f"{event['recorded_at']}  {_MATCH_LABELS[event['action']]}  {event['nav_key']}")
+        label = "录音信息已变，撤销自动匹配" if event["reason"] == "metadata_changed" else _MATCH_LABELS[event["action"]]
+        lines.append(f"{event['recorded_at']}  {label}  {event['nav_key']}")
     return "\n".join(lines)
 
 
@@ -192,7 +193,7 @@ def register(subparsers) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from . import flow, listening, mixes, navidrome, relay, runtime
+    from . import flow, listening, mixes, navidrome, organize, relay, runtime
 
     try:
         parser = Parser(prog="melo", description="Melo Vault 个人音乐曲库")
@@ -200,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--json", action="store_true", help="以 JSON 输出")
         commands = parser.add_subparsers(required=True)
         register(commands)
-        for module in (navidrome, mixes, listening, runtime, flow, relay):
+        for module in (navidrome, mixes, listening, runtime, flow, relay, organize):
             module.register(commands)
         args = parser.parse_args(argv)
 

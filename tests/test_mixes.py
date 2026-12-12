@@ -166,6 +166,39 @@ class MixTest(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 mixes.parse(self.conn, raw)
 
+    def test_artist_request_only_prefers_artist_over_retired_playlist(self):
+        self.import_snapshot(snapshot("early", playlists=[playlist("gone", "虚构乐手")],
+                                      songs=[song("playlist-song", lists=("gone",))]))
+        self.import_snapshot(snapshot("middle", when="2026-02-02T00:00:00Z", playlists=[playlist("active")], songs=[
+            song("artist-song", artists=["虚构乐手"], lists=("active",)),
+        ]))
+        self.assertEqual(self.keys(mixes.parse(self.conn, "我想听一首虚构乐手的歌")), ["qq:artist-song"])
+        self.assertEqual(self.keys(mixes.parse(self.conn, "推荐虚构乐手的歌")), ["qq:artist-song"])
+        self.assertEqual(self.keys(mixes.parse(self.conn, "从「虚构乐手」的歌单里选三首")), ["qq:playlist-song"])
+        self.assertEqual(mixes.parse(self.conn, "从「虚构乐手」的歌单里选三首")["limit"], 3)
+        with self.assertRaisesRegex(ValueError, "同名类型"):
+            mixes.parse(self.conn, "虚构乐手")
+        self.import_snapshot(snapshot("latest", when="2026-02-03T00:00:00Z",
+                                      playlists=[playlist("returned", "虚构乐手")], songs=[]))
+        with self.assertRaisesRegex(ValueError, "同名类型"):
+            mixes.parse(self.conn, "我想听一首虚构乐手的歌")
+        self.assertEqual(self.keys(mixes.parse(self.conn, "歌手「虚构乐手」")), ["qq:artist-song"])
+
+    def test_casual_modes_and_soft_commute_preference(self):
+        self.add_nav(child("loud", title="舞曲", genre="EDM"), child("soft", title="氛围曲", genre="Ambient"))
+        old = mixes.parse(self.conn, "看看经典老歌")
+        random = mixes.parse(self.conn, "随便听听")
+        commute = self.results(mixes.parse(self.conn, "下班路上听，轻一点"))
+        self.assertEqual(old["mode"], "old")
+        self.assertEqual(random["mode"], "random")
+        self.assertEqual(commute["spec"]["scene"], "commute")
+        self.assertTrue(commute["spec"]["prefer_steady"])
+        self.assertEqual([item["nav_id"] for item in commute["items"]], ["soft", "loud"])
+        self.assertTrue(any("平稳偏好" in reason for reason in commute["items"][0]["reasons"]))
+        for raw in ("下班路上听，轻一点但不要鼓", "看看经典老歌，避开钢琴", "随便听听但只能粤语"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                mixes.parse(self.conn, raw)
+
     def test_coding_instrumental_minutes_unknown_duration_and_no_acoustic_guess(self):
         self.add_nav(
             child("known", title="有流派", genre="Instrumental", duration=1799, path="/private/song"),

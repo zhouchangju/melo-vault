@@ -30,6 +30,8 @@ def _context_row(track, evidence):
         "last_played": evidence.last_played.isoformat() if evidence.last_played else None,
         "early_stops": evidence.early_stops,
         "tags": sorted({row["tag"] for row in evidence.annotations if row["tag"]}),
+        "classification": evidence.classification,
+        "audio": evidence.audio,
         "feedback": [
             {field: row[field] for field in ("action", "scene", "recorded_at", "expires_at")}
             for row in sorted(evidence.feedback, key=lambda row: (row["scene"], row["action"]))

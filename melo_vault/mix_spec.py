@@ -33,7 +33,7 @@ SCENES = {
     "calm": ("calm", "安静", "平静"),
     "sad": ("sad", "伤感", "难过"),
     "happy": ("happy", "开心", "轻快", "快乐"),
-    "commute": ("commute", "通勤", "开车", "在路上"),
+    "commute": ("commute", "通勤", "开车", "在路上", "上下班路上", "上班路上", "下班路上"),
     "night_drive": ("night_drive", "晚上开车", "夜晚开车", "夜间开车", "夜间驾车", "夜驾"),
 }
 _SCENE_ALIASES = {name: scene for scene, names in SCENES.items() for name in names}
@@ -63,10 +63,13 @@ class MixSpec:
     exclude_genres: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     exclude_tags: tuple[str, ...] = ()
+    labels: tuple[str, ...] = ()
+    exclude_labels: tuple[str, ...] = ()
     liked_only: bool = False
     playable_only: bool = False
     instrumental_only: bool = False
     prefer_less_vocals: bool = False
+    prefer_steady: bool = False
     energy_sequence: tuple[str, ...] = ()
     limit: int = 20
     scene: str = ""
@@ -241,12 +244,14 @@ def parse(conn, text: str) -> dict:
             lambda m: append("prefer_history", _study_playlist(playlist_index(), m[1])))
     consume(r"(?:没放进|不在|排除|不要|避开|去掉|没加入)\s*" + _SCOPE,
             lambda m: playlist_clause(m, "exclude", "current"))
-    consume(r"(?:从|来自)\s*" + _SCOPE, lambda m: playlist_clause(m, "include", "auto"))
+    consume(r"(?:从|来自)\s*" + _SCOPE + r"(?:的?歌单[里中])?",
+            lambda m: playlist_clause(m, "include", "auto"))
     consume(r"(?:同时在|且在|并在|也在)\s*" + _SCOPE,
             lambda m: playlist_clause(m, "include", "current"))
     consume(r"^" + _LIST_SCOPE + _LIST + r"$", lambda m: append_playlist("include", "auto", m[1]))
 
-    for label, field in (("歌手", "artists"), ("专辑", "albums"), ("流派", "genres"), ("风格", "genres"), ("标签", "tags")):
+    for label, field in (("歌手", "artists"), ("专辑", "albums"), ("流派", "genres"),
+                         ("风格", "genres"), ("标签", "tags"), ("分类", "labels")):
         consume(r"(不要|排除|避开)?\s*" + label + r"\s*[:=]?\s*" + _LIST,
                 lambda m, field=field: append("exclude_" + field if m[1] else field, m[2]))
     consume(r"(不要|排除|避开)?\s*《([^》]+)》",
@@ -260,6 +265,8 @@ def parse(conn, text: str) -> dict:
     consume(r"(?:几首|几曲)", lambda m: assign("limit", 5))
     consume(r"(?:尽量\s*(?:少(?:一?点)?人声|无人声|纯音乐)|少人声)",
             lambda m: assign("prefer_less_vocals", True))
+    consume(r"(?:^|(?<=[\x00,，、；;]))\s*轻一?点(?=$|[\x00,，。！？?；;])",
+            lambda m: assign("prefer_steady", True))
     energy_terms = {label: value for value, label in ENERGY_LABELS.items()}
     terms = "|".join(energy_terms)
     consume(rf"前半段\s*(?:更|偏)?\s*({terms})[\s,，、；;]*后半段\s*(?:更|偏)?\s*({terms})",
@@ -270,14 +277,16 @@ def parse(conn, text: str) -> dict:
     consume(r"(?:只挑|只选|只要|只听|挑出|选出|选|挑)?\s*(?:我喜欢|我最喜欢|我点赞)(?:的歌|的)?",
             lambda m: assign("liked_only", True))
     for pattern, mode in (
-        (r"(?:重新发现|重温|怀旧|(?:经典)?老歌|以前收藏的歌|旧收藏)", "old"),
+        (r"(?:重新发现|重温|怀旧|(?:看看\s*)?(?:经典)?老歌|以前收藏的歌|旧收藏)", "old"),
         (r"(?:探索|发现|没怎么听过的歌|少听的歌|换点口味|换一批|新鲜点)", "discover"),
         (r"(?:常听的歌|最爱的歌|最爱|偏爱|收藏优先)", "favorites"),
-        (r"(?:随便|随机)", "random"),
+        (r"(?:随便(?:听听)?|随机)", "random"),
     ):
         consume(pattern, lambda m, mode=mode: assign("mode", mode))
     consume(r"(?:适合|准备|用来|用于|想要|适于|心情|带点|给)\s*(" + _SCENE_WORDS + r")",
             lambda m: assign("scene", canonical_scene(m[1])))
+    consume(r"(?:^|(?<=[\x00,，、；;]))\s*(?:上下班|上班|下班)路上听(?=$|[\x00,，。！？?；;])",
+            lambda m: assign("scene", "commute"))
     consume(r"(?:^|[\x00\s,，])(?:的)?(" + _SCENE_WORDS + r")(?:歌单|的歌单|的歌|的音乐)?(?=$|[\x00\s,，。])",
             lambda m: assign("scene", canonical_scene(m[1])))
 
@@ -285,8 +294,12 @@ def parse(conn, text: str) -> dict:
     if spec and re.fullmatch(connectors, text):
         return MixSpec.validate(spec).json()
 
-    remaining = re.sub(r"^" + _REQUEST_PREFIX, "", text.strip())
+    request_prefix = re.match(r"^" + _REQUEST_PREFIX, text.strip())
+    remaining = text.strip()[request_prefix.end():] if request_prefix else text
     remaining = remaining.strip("\x00 \t,，。！？?")
+    track_request = "limit" in spec or bool(request_prefix and (
+        request_prefix[0].strip() in {"我想听", "想听"} or re.search(r"的(?:歌|音乐)$", remaining)
+    ))
     names = []
     if not re.search(r"[「」『』《》,，；;]", original):
         names.append((original, True))
@@ -297,7 +310,7 @@ def parse(conn, text: str) -> dict:
         tracks = catalog.tracks(conn)
         index = playlist_index()
         for name, whole_request in names:
-            field = _catalog_entity(tracks, index, name)
+            field = _catalog_entity(tracks, index, name, tracks_requested=track_request and not whole_request)
             if field:
                 if whole_request:
                     spec.clear()
@@ -309,7 +322,7 @@ def parse(conn, text: str) -> dict:
     raise ValueError("选歌请求含未识别的条件，请改写或用 --spec 提交明确规则")
 
 
-def _catalog_entity(tracks, index, name):
+def _catalog_entity(tracks, index, name, *, tracks_requested=False):
     needle = normalize(name)
     matches = {
         field for field, found in (
@@ -318,6 +331,9 @@ def _catalog_entity(tracks, index, name):
             ("playlist", needle in index.history),
         ) if found
     }
+    if (tracks_requested and matches == {"artists", "playlist"}
+            and index.current_ids.isdisjoint(index.history[needle])):
+        return "artists"
     if len(matches) > 1:
         raise ValueError("曲库里有多个同名类型，请明确指定歌手、歌名或歌单")
     return next(iter(matches), None)

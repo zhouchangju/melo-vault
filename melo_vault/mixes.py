@@ -10,9 +10,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import catalog, listening
+from . import audio_features, catalog, listening, organize
 from .db import transaction
-from .mix_rules import INSTRUMENTAL, feature_cue, scene_hint
+from .mix_rules import Cue, INSTRUMENTAL, feature_cue, scene_hint
 from .mix_spec import (
     ENERGY_LABELS,
     MixSpec,
@@ -287,14 +287,22 @@ class Evidence:
     old_since: datetime | None
     playable: bool
     liked: bool
+    classification: list[dict]
+    audio: dict | None
+
+    @property
+    def label_tags(self):
+        return {normalize(row["tag"]) for row in self.classification}
 
     @classmethod
-    def collect(cls, track, signals, feedback_rows, annotation_rows, spec, now):
+    def collect(cls, track, signals, feedback_rows, annotation_rows, spec, now, suggested, audio):
         aliases = _keys(track)
         scopes = {"", spec.scene}
         feature_scopes = set(spec.energy_sequence)
         if spec.prefer_less_vocals:
             feature_scopes.add("less_vocals")
+        if spec.prefer_steady:
+            feature_scopes.add("steady")
         accepted_scopes = scopes | feature_scopes
         feedback = {}
         for key in aliases:
@@ -331,8 +339,9 @@ class Evidence:
             active_preference["action"] == "like" if active_preference
             else bool(track["liked"] or track["starred"])
         )
+        metrics = audio_features.cached_metrics(track, audio)
         return cls(
-            track, memberships, {row["name"] for row in history},
+            track, memberships, {row["name"] for row in history if organize.playlist_name(row)},
             artists, genres, tags,
             {("歌手", value) for value in artists}
             | {("流派", value) for value in genres}
@@ -343,6 +352,7 @@ class Evidence:
             signal.get("early_stops") or 0, listening_seen,
             min((_timestamp(row["snapshot_at"]) for row in history), default=None),
             bool(track["nav_id"] and not track["missing"]), liked,
+            organize.labels(track, annotations, suggested, metrics), metrics,
         )
 
 
@@ -386,7 +396,7 @@ def _matches(item, spec, playlists, now):
     for field, observed in (
         ("titles", {normalize(item.track["title"])}),
         ("albums", {normalize(item.track["album"] or "")}), ("artists", item.artists),
-        ("genres", item.genres), ("tags", item.tags),
+        ("genres", item.genres), ("tags", item.tags), ("labels", item.label_tags),
     ):
         include = set(map(normalize, getattr(spec, field)))
         exclude = set(map(normalize, getattr(spec, f"exclude_{field}")))
@@ -429,7 +439,7 @@ def _score(item, spec, playlists, profile, now):
         ("titles", {normalize(track["title"])}, "歌名（保留版本标记）"),
         ("albums", {normalize(track["album"] or "")}, "专辑"),
         ("artists", item.artists, "歌手"), ("genres", item.genres, "流派"),
-        ("tags", item.tags, "手工标签"),
+        ("tags", item.tags, "手工标签"), ("labels", item.label_tags, "分类"),
     ):
         matches = [value for value in getattr(spec, field) if normalize(value) in observed]
         if matches:
@@ -493,6 +503,9 @@ def _score(item, spec, playlists, profile, now):
         if weight:
             add(weight, reason)
             scene_evidence = True
+        elif suggestion := _soft_scene(item, spec.scene):
+            add(*suggestion)
+            scene_evidence = True
         if not scene_evidence:
             reasons.append("场景适配未知")
 
@@ -519,6 +532,26 @@ def _score(item, spec, playlists, profile, now):
     if not item.playable:
         reasons.append("仅有目录记忆，当前没有可用音源")
     return score, reasons, scene_evidence
+
+
+def _soft_scene(item, scene):
+    weights = {"playlist_current": 1.6, "playlist_history": 1.0, "ai": 1.0}
+    sources = {"playlist_current": "当前 QQ 歌单分类", "playlist_history": "历史 QQ 歌单分类", "ai": "AI 建议"}
+    return max(
+        ((weights[row["source"]] * row["confidence"], f"{sources[row['source']]} · {row['tag']}，可能适合")
+         for row in item.classification if row["source"] in weights
+         and row["group"] in {"activity", "suggestion"} and canonical_scene(row["tag"]) == scene),
+        default=None,
+    )
+
+
+def _feature_cue(item, feature):
+    cue = feature_cue(feature, item.tags, item.genres, item.historical_names, item.feature_feedback)
+    if cue.reason or feature != "steady":
+        return cue
+    if any(row["source"] == "audio" and row["tag"] == "音量平稳" for row in item.classification):
+        return Cue(0.5, "本地音频片段音量平稳")
+    return cue
 
 
 def _rotation(seed, key):
@@ -588,8 +621,10 @@ def collect_evidence(conn, tracks, spec, now):
     signals = _signals(conn, tracks)
     feedback_rows = _feedback_rows(conn)
     annotation_rows = _annotation_rows(conn, now)
+    suggested = organize.suggestions(conn)
+    audio = audio_features.cached(conn)
     return {
-        track["key"]: Evidence.collect(track, signals, feedback_rows, annotation_rows, spec, now)
+        track["key"]: Evidence.collect(track, signals, feedback_rows, annotation_rows, spec, now, suggested, audio)
         for track in tracks
     }
 
@@ -612,6 +647,8 @@ def generate(conn, spec, *, now=None) -> dict:
     features = set(spec.energy_sequence)
     if spec.prefer_less_vocals:
         features.add("less_vocals")
+    if spec.prefer_steady:
+        features.add("steady")
     cues = {}
     for item in evidence.values():
         if not _matches(item, spec, playlists, now):
@@ -625,7 +662,7 @@ def generate(conn, spec, *, now=None) -> dict:
         elif rotating:
             score += tie_break * 0.9
         cues[track["key"]] = {
-            feature: feature_cue(feature, item.tags, item.genres, item.historical_names, item.feature_feedback)
+            feature: _feature_cue(item, feature)
             for feature in features
         }
         if spec.prefer_less_vocals:
@@ -633,6 +670,10 @@ def generate(conn, spec, *, now=None) -> dict:
             score += voice.weight
             prefix = "人声" if not voice.weight else "少人声偏好 · "
             reasons.append(_cue_reason(prefix, voice))
+        if spec.prefer_steady:
+            steady = cues[track["key"]]["steady"]
+            score += steady.weight
+            reasons.append(_cue_reason("平稳偏好 · ", steady))
         scene_evidence_by_key[track["key"]] = scene_evidence
         candidates.append({
             **{name: track[name] for name in ("key", "title", "artists", "album", "nav_id", "duration")},
@@ -673,6 +714,8 @@ def generate(conn, spec, *, now=None) -> dict:
             warnings.append(f"{unknown} 首入选曲目人声信息未知")
         if not any(cue.weight > 0 for cue in voice_cues):
             warnings.append("入选曲目中没有支持少人声偏好的线索")
+    if spec.prefer_steady and items and not any(cues[row["key"]]["steady"].weight > 0 for row in items):
+        warnings.append("入选曲目中没有支持平稳偏好的线索")
     for phase, feature, observed in zip(_PHASES, spec.energy_sequence, phase_evidence):
         if not any(cue.weight > 0 for cue in observed):
             warnings.append(f"{phase}缺少支持{ENERGY_LABELS[feature]}偏好的线索")

@@ -317,6 +317,9 @@ def _nav_fields(row) -> dict:
                 _timestamp(starred, "starred")
             values["starred"] = bool(starred)
     if row.get("type") == "music" and not values["missing"]:
+        values.setdefault("artists", "[]")
+        values.setdefault("album", None)
+        values.setdefault("path", None)
         values.setdefault("play_count", 0)
         values.setdefault("rating", 0)
         values.setdefault("starred", False)
@@ -376,16 +379,27 @@ def _album_key(row) -> str:
 def _match_exact(conn) -> int:
     qq_groups = defaultdict(list)
     nav_groups = defaultdict(list)
-    pairs = conn.execute("SELECT mid, nav_key, action FROM match_pair").fetchall()
-    decided = {(row["mid"], row["nav_key"]) for row in pairs}
-    linked_qq = {row["mid"] for row in pairs if row["action"] in _ACTIVE}
-    linked_nav = {row["nav_key"] for row in pairs if row["action"] in _ACTIVE}
+    qq = {row["mid"]: row for row in conn.execute("SELECT * FROM qq_current ORDER BY mid")}
+    available = {row["nav_key"]: row for row in conn.execute(
+        "SELECT * FROM nav_track WHERE missing = 0 ORDER BY nav_key"
+    )}
+    decided, linked_qq, linked_nav = set(), set(), set()
+    for mid, key, action in conn.execute("SELECT mid, nav_key, action FROM match_pair").fetchall():
+        if (action == "auto" and key in available
+                and _candidate_reason(qq[mid], available[key]) != "exact_title_artists_album"):
+            conn.execute("DELETE FROM match_pair WHERE mid = ? AND nav_key = ?", (mid, key))
+            _match_history(conn, mid, key, "unlink", "metadata_changed")
+            continue
+        decided.add((mid, key))
+        if action in _ACTIVE:
+            linked_qq.add(mid)
+            linked_nav.add(key)
 
-    for row in conn.execute("SELECT * FROM qq_current ORDER BY mid"):
+    for row in qq.values():
         signature = _signature(row)
         if signature[1]:
             qq_groups[signature].append(row)
-    for row in conn.execute("SELECT * FROM nav_track WHERE missing = 0 ORDER BY nav_key"):
+    for row in available.values():
         nav_groups[_signature(row)].append(row)
 
     linked = 0
@@ -417,6 +431,10 @@ def _record_match(conn, mid, nav_key, action, reason) -> None:
         """,
         (mid, nav_key, action),
     )
+    _match_history(conn, mid, nav_key, action, reason)
+
+
+def _match_history(conn, mid, nav_key, action, reason) -> None:
     now = datetime.now(UTC).isoformat(timespec="microseconds")
     conn.execute(
         "INSERT INTO match_event (mid, nav_key, action, reason, recorded_at) VALUES (?, ?, ?, ?, ?)",
