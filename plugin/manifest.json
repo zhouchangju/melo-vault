@@ -1,0 +1,29 @@
+{
+  "name": "Melo Listening",
+  "author": "Melo Vault",
+  "version": "0.1.0",
+  "description": "Records playback events for one account in local plugin storage",
+  "permissions": {
+    "users": {
+      "reason": "Receive playback events for the assigned Navidrome account"
+    },
+    "storage": {
+      "reason": "Append normalized playback events for local Melo Vault import"
+    }
+  },
+  "config": {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "username": {
+          "type": "string",
+          "description": "Navidrome username to record"
+        }
+      },
+      "required": [
+        "username"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
