@@ -193,7 +193,17 @@ def register(subparsers) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from . import flow, listening, mixes, navidrome, organize, relay, runtime
+    from . import (
+        flow,
+        listening,
+        lyric_align,
+        lyric_sources,
+        mixes,
+        navidrome,
+        organize,
+        relay,
+        runtime,
+    )
 
     try:
         parser = Parser(prog="melo", description="Melo Vault 个人音乐曲库")
@@ -203,6 +213,10 @@ def main(argv: list[str] | None = None) -> int:
         register(commands)
         for module in (navidrome, mixes, listening, runtime, flow, relay, organize):
             module.register(commands)
+        lyrics = commands.add_parser("lyrics", help="抓取、检查或对齐本地歌词")
+        lyrics_commands = lyrics.add_subparsers(required=True)
+        lyric_sources.register(lyrics_commands)
+        lyric_align.register(lyrics_commands)
         args = parser.parse_args(argv)
 
         home = args.home or Path(os.environ.get("MELO_HOME") or "~/.melo-vault")
