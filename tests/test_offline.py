@@ -118,6 +118,159 @@ class OfflineBrowserTest(BrowserFixture):
           a.dispatchEvent(new Event('ended'));
         }}""")
 
+    def test_end_before_first_sound_and_blocked_autoplay_reuse_one_blob_without_worker(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.browser, "iPhone 13", service_workers="block")
+        page.evaluate("""() => {
+          const a = document.querySelector('#audio');
+          const play = a.play.bind(a);
+          window.calls = [];
+          window.tapping = false;
+          document.querySelector('#play').addEventListener('click', () => {
+            window.tapping = true;
+          }, true);
+          document.addEventListener('click', () => window.tapping = false);
+          a.play = () => {
+            if (!a.hasAttribute('src')) return play();
+            calls.push([a.src, a.muted, tapping]);
+            if (!a.src.startsWith('blob:')) {
+              a.addEventListener('loadedmetadata', () => {
+                Object.defineProperty(a, 'ended', {configurable: true, value: true});
+                a.addEventListener('loadstart', () => delete a.ended, {once: true});
+                a.dispatchEvent(new Event('ended'));
+              }, {once: true});
+              return new Promise(() => {});
+            }
+            if (calls.length < 4) return Promise.reject(new DOMException('', 'NotAllowedError'));
+            return play();
+          };
+        }""")
+        requests = []
+        page.on("request", lambda req: requests.append(urlsplit(req.url).path)
+                if req.resource_type == "fetch" else None)
+        page.get_by_role("button", name="播放 单曲 A", exact=True).click()
+        for _ in range(2):
+            expect(page.locator("#player-status")).to_contain_text("点播放")
+            page.click("#play")
+        self.playing(page)
+        calls = page.evaluate("calls")
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(calls[1][0].startswith("blob:"))
+        self.assertEqual([row[0] for row in calls[1:]], [calls[1][0]] * 3)
+        self.assertFalse(any(row[1] for row in calls))
+        self.assertEqual([row[2] for row in calls[1:]], [False, True, True])
+        for path in ("/api/cache-index", "/api/audio", "/api/lyrics"):
+            self.assertEqual(requests.count(path), 1, requests)
+        expect(page.locator("#now-title")).to_have_text("单曲 A")
+        expect(page.locator("#player-status")).to_be_hidden()
+        self.assertFalse(self.errors)
+
+    def test_cancel_while_download_is_making_progress(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.browser, "iPhone 13", service_workers="block")
+        self.start_track(page, "单曲 A")
+        page.evaluate("""() => {
+          const normal = window.fetch;
+          window.fetch = async (url, options) => {
+            const response = await normal(url, options);
+            if (!url.startsWith('/api/audio?')) return response;
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            window.signal = options.signal;
+            return new Response(new ReadableStream({
+              start(controller) {
+                const half = bytes.length / 2;
+                controller.enqueue(bytes.slice(0, half));
+                window.releaseAudio = () => {
+                  controller.enqueue(bytes.slice(half));
+                  controller.close();
+                };
+              }
+            }), {headers: response.headers});
+          };
+        }""")
+        self.early_end(page)
+        expect(page.locator("#player-status")).to_contain_text("50%")
+        expect(page.locator("#play")).to_have_attribute("aria-label", "取消准备")
+        page.click("#play")
+        self.assertTrue(page.evaluate("window.signal.aborted"))
+        page.evaluate("window.releaseAudio()")
+        expect(page.locator("#player-status")).to_contain_text("已取消")
+        self.assertTrue(page.locator("#audio").evaluate("a => a.paused && !a.hasAttribute('src')"))
+        self.assertFalse(self.errors)
+
+    def test_hiding_page_or_logging_out_cancels_pending_blob_start(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.browser, "iPhone 13")
+        page.evaluate("""() => {
+          const a = document.querySelector('#audio');
+          const play = a.play.bind(a);
+          a.play = () => {
+            if (!a.src.startsWith('blob:')) return play();
+            return new Promise(resolve => window.releaseStart = resolve);
+          };
+        }""")
+        self.start_track(page, "单曲 A")
+        for hide in (True, False):
+            self.early_end(page)
+            wait_for(page, "!!window.releaseStart")
+            if hide:
+                page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+                page.evaluate("window.dispatchEvent(new Event('pageshow'))")
+            else:
+                page.click("#device-trigger")
+                page.click("#logout")
+                expect(page.locator("#login-form")).to_be_visible()
+            page.evaluate("() => { window.releaseStart(); delete window.releaseStart; }")
+            self.assertTrue(page.locator("#audio").evaluate("a => a.paused && !a.hasAttribute('src')"))
+            if hide:
+                page.click("#play")
+                self.playing(page)
+        self.assertFalse(self.errors)
+
+    def test_handoff_discards_late_decoded_audio(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.browser, "iPhone 13", service_workers="block")
+        self.start_track(page, "单曲 A")
+        page.evaluate("""() => {
+          window.iphonePlaybackBlob = async (bytes, mime, duration, signal) => {
+            window.verified = [bytes.length, mime, duration];
+            window.decodeSignal = signal;
+            await new Promise(resolve => window.releaseDecode = resolve);
+            return new Blob([bytes], {type: mime});
+          };
+        }""")
+        self.early_end(page)
+        wait_for(page, "!!window.releaseDecode")
+        self.assertEqual(page.evaluate("verified"), [len(self.upstream.originals["one"]), "audio/wav", 60])
+        other = self.page(self.browser)
+        other.click("#claim")
+        self.playing(other)
+        expect(page.locator("#claim")).to_be_visible()
+        self.assertTrue(page.evaluate("window.decodeSignal.aborted"))
+        page.evaluate("window.releaseDecode()")
+        self.assertTrue(page.locator("#audio").evaluate("a => a.paused && !a.hasAttribute('src')"))
+        self.assertFalse(self.errors)
+
+    def test_expired_session_during_original_fetch_returns_to_login(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.browser, "iPhone 13")
+        self.start_track(page, "单曲 A")
+        page.evaluate("""() => {
+          const normal = window.fetch;
+          window.fetch = (url, options) => url.startsWith('/api/audio?')
+            ? Promise.resolve(new Response(null, {status: 401})) : normal(url, options);
+        }""")
+        self.early_end(page)
+        expect(page.locator("#login-form")).to_be_visible()
+        expect(page.locator("#login-status")).to_contain_text("重新登录")
+        self.assertTrue(page.locator("#audio").evaluate("a => a.paused && !a.hasAttribute('src')"))
+        self.assertFalse(self.errors)
+
     def test_false_end_retries_only_the_verified_original_once(self):
         from playwright.sync_api import expect
 
@@ -131,11 +284,9 @@ class OfflineBrowserTest(BrowserFixture):
         title = page.inner_text("#now-title")
         self.assertFalse(page.locator("#audio").evaluate("a => a.src.startsWith('blob:')"))
         self.early_end(page)
-        expect(page.locator("#player-status")).to_contain_text("原件已就绪")
-        expect(page.locator("#now-title")).to_have_text(title)
-        self.assertFalse(page.request.get(self.url + "api/state").json()["playing"])
-        page.click("#play")
         self.playing(page)
+        expect(page.locator("#now-title")).to_have_text(title)
+        expect(page.locator("#player-status")).to_be_hidden()
         self.assertTrue(page.locator("#audio").evaluate("a => a.src.startsWith('blob:')"))
         page.click("#play")
         page.click("#play")
@@ -161,19 +312,52 @@ class OfflineBrowserTest(BrowserFixture):
         page = self.page(self.browser, "iPhone 13")
         self.start_track(page, "单曲 A")
         self.early_end(page, "30", "30")
-        expect(page.locator("#player-status")).to_contain_text("原件已就绪")
-        wait_for(page, """async () => (await (await fetch('/api/state')).json()).position_ms === 30000""")
-        page.click("#play")
+        self.playing(page)
         wait_for(page, "document.querySelector('#audio').currentTime > 30.1 && !document.querySelector('#audio').paused")
         self.start_track(page, "无时长")
         self.early_end(page, "0.078", "0.078")
-        expect(page.locator("#player-status")).to_contain_text("原件已就绪")
+        self.playing(page)
+        self.assertTrue(page.locator("#audio").evaluate("a => a.src.startsWith('blob:')"))
         expect(page.locator("#now-title")).to_have_text("无时长")
+        page.click("#repeat")
+        page.click("#repeat")
+        self.early_end(page, "0.078", "0.078")
+        expect(page.locator("#player-status")).to_contain_text("仍提前结束")
+        self.assertTrue(page.locator("#audio").evaluate("a => a.paused && !a.hasAttribute('src')"))
+        self.assertFalse(self.errors)
+
+    def test_media_session_tap_can_play_the_ready_original_while_hidden(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.browser)
+        page.add_init_script("""(() => {
+          const session = navigator.mediaSession;
+          session.setActionHandler = (action, handler) => {
+            if (action === 'play') window.remotePlayButton = handler;
+          };
+        })()""")
+        page.reload()
+        expect(page.locator("#play-all")).to_be_visible()
+        self.start_track(page, "单曲 A")
+        page.locator("#audio").evaluate("""a => {
+          const play = a.play.bind(a);
+          a.play = () => {
+            a.play = play;
+            return Promise.reject(new DOMException('', 'NotAllowedError'));
+          };
+        }""")
+        self.early_end(page)
+        expect(page.locator("#player-status")).to_contain_text("点播放")
+        page.evaluate("""() => {
+          Object.defineProperty(document, "hidden", {configurable: true, value: true});
+          document.dispatchEvent(new Event("visibilitychange"));
+          window.remotePlayButton();
+        }""")
+        self.playing(page)
+        self.assertTrue(page.locator("#audio").evaluate("a => a.src.startsWith('blob:')"))
         self.assertFalse(self.errors)
 
     def test_resuming_beyond_a_truncated_stream_retries_at_shared_position(self):
-        from playwright.sync_api import expect
-
         page = self.page(self.browser, "iPhone 13")
         self.start_track(page, "单曲 A")
         page.click("#play")
@@ -193,9 +377,8 @@ class OfflineBrowserTest(BrowserFixture):
         with patch.object(self.upstream, "stream", truncated):
             other = self.page(self.browser, "iPhone 13")
             other.click("#claim")
-            expect(other.locator("#player-status")).to_contain_text("原件已就绪")
-            self.assertEqual(other.request.get(self.url + "api/state").json()["position_ms"], 30000)
-            other.click("#play")
+            self.playing(other)
+            self.assertTrue(other.locator("#audio").evaluate("a => a.src.startsWith('blob:')"))
             wait_for(other, "document.querySelector('#audio').currentTime > 30.1 && !document.querySelector('#audio').paused")
         self.assertFalse(self.errors)
 
@@ -255,7 +438,7 @@ class OfflineBrowserTest(BrowserFixture):
         self.early_end(page, "0.078", "0.078")
         page.evaluate("window.releaseShuffle()")
         expect(page.locator("#player-status")).to_contain_text("正在校验")
-        expect(page.locator("#play")).to_be_disabled()
+        expect(page.locator("#play")).to_be_enabled()
         expect(page.locator("#now-title")).to_have_text(title)
         page.click("#next")
         self.playing(page)
@@ -403,10 +586,8 @@ class OfflineBrowserTest(BrowserFixture):
         self.playing(page)
         before = len(self.writes)
         self.early_end(page, "60", "0.1")
-        expect(page.locator("#player-status")).to_contain_text("原件已就绪")
-        expect(page.locator("#offline-playlist li").first).to_have_attribute("aria-current", "true")
-        page.click("#play")
         self.playing(page)
+        expect(page.locator("#offline-playlist li").first).to_have_attribute("aria-current", "true")
         self.assertTrue(page.locator("#audio").evaluate("a => a.src.startsWith('blob:')"))
         page.locator("#audio").evaluate("a => { a.currentTime = a.duration - 0.15; }")
         expect(page.locator("#offline-playlist li").nth(1)).to_have_attribute("aria-current", "true")

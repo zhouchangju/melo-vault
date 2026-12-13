@@ -51,10 +51,10 @@ class BrowserFixture(unittest.TestCase):
         )
         self.addCleanup(self.chromium.close)
 
-    def page(self, browser, device=None, *, tracks=3):
+    def page(self, browser, device=None, *, tracks=3, service_workers="allow"):
         opts = dict(self.pw.devices[device]) if device else {"viewport": {"width": 1280, "height": 850}}
         opts.pop("default_browser_type", None)
-        context = browser.new_context(**opts, locale="zh-CN", service_workers="allow")
+        context = browser.new_context(**opts, locale="zh-CN", service_workers=service_workers)
         self.addCleanup(context.close)
         page = context.new_page()
         page.set_default_timeout(8000)
