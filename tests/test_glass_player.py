@@ -276,6 +276,120 @@ class GlassPlayerTest(BrowserFixture):
             self.assertEqual(len(mixes.generate(conn, spec)["items"]), 1)
         self.assertFalse(self.errors)
 
+    def test_clearing_empty_results_restores_the_current_page_without_interrupting_playback(self):
+        from playwright.sync_api import expect
+
+        self.add_catalog_pages()
+        page = self.page(self.chromium, tracks=100)
+        page.click("#page-next")
+        expect(page.locator("#page-count")).to_have_text("101–200 / 755")
+        page.click("#play-all")
+        self.playing(page)
+        before = page.request.get(self.url + "api/state").json()
+        query = page.locator("#request")
+        query.fill("播放我喜欢的歌")
+        query.press("Enter")
+        expect(page.locator("#empty")).to_be_visible()
+        expect(page.locator("#play-all")).to_be_disabled()
+        page.click("#save-toggle")
+        expect(page.locator("#save-form")).to_be_visible()
+
+        current = before["items"][before["index"]]["key"]
+        response = page.request.post(
+            self.url + "api/feedback", headers={"Origin": self.url.rstrip("/")},
+            data={"key": current, "action": "like", "enabled": True},
+        )
+        self.assertEqual(response.status, 200)
+        requests = []
+        page.on("request", lambda req: requests.append(req.url.rsplit("/", 1)[-1]))
+        query.clear()
+        expect(query).to_be_focused()
+        expect(page.locator("#pages")).to_be_visible()
+        expect(page.locator("#page-count")).to_have_text("101–200 / 755")
+        expect(page.locator("#results .result")).to_have_count(100)
+        expect(page.locator("#empty")).to_be_hidden()
+        expect(page.locator("#proposal-head")).to_be_hidden()
+        expect(page.locator("#save-toggle")).to_have_attribute("aria-expanded", "false")
+        expect(page.locator("#play-all")).to_be_enabled()
+        self.assertFalse({"home", "mix"}.intersection(requests))
+        expect(page.locator("#heart")).to_have_attribute("aria-pressed", "true")
+        after = page.request.get(self.url + "api/state").json()
+        self.assertEqual((before["epoch"], before["items"]), (after["epoch"], after["items"]))
+        self.assertFalse(page.locator("#audio").evaluate("audio => audio.paused"))
+        self.assertFalse(self.errors)
+
+    def test_empty_submit_skips_saved_back_history_and_clears_search_errors(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, tracks=100)
+        query = page.locator("#request")
+        query.fill("来五首")
+        query.press("Enter")
+        results = page.locator("#results .result")
+        expect(results).to_have_count(5)
+        page.click("#saved")
+        query.clear()
+        expect(page.locator("#saved-view")).to_be_visible()
+        page.locator(".saved-entry").click()
+        expect(results).to_have_count(3)
+        page.click("#restore-catalog")
+        expect(results).to_have_count(5)
+        for value in ("", "   "):
+            page.click("#saved")
+            page.locator(".saved-entry").click()
+            expect(results).to_have_count(3)
+            query.fill("草稿")
+            query.fill(value)
+            expect(results).to_have_count(3)
+            if value:
+                query.press("Enter")
+            else:
+                page.click("#generate")
+            expect(results).to_have_count(100)
+            expect(query).to_have_value("")
+
+        query.fill("不明关键词xyz")
+        with page.expect_response("**/api/mix") as response:
+            query.press("Enter")
+        self.assertEqual(response.value.status, 422)
+        expect(page.locator("#library-status")).to_be_visible()
+        query.evaluate("""input => {
+            input.value = "";
+            input.dispatchEvent(new InputEvent("input", { isComposing: true }));
+        }""")
+        expect(page.locator("#library-status")).to_be_visible()
+        query.dispatch_event("compositionend")
+        expect(page.locator("#library-status")).to_be_hidden()
+        expect(query).to_be_focused()
+        self.assertFalse(self.errors)
+
+    def test_clearing_search_discards_pending_and_deferred_results(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, tracks=100)
+        held = []
+        page.route("**/api/mix", lambda route: held.append(route))
+        query = page.locator("#request")
+        for pending in (True, False):
+            query.fill("来三首")
+            with page.expect_request("**/api/mix"):
+                page.click("#generate")
+            query.focus()
+            if not pending:
+                held.pop().continue_()
+                expect(page.locator("#catalog")).to_have_text("看结果")
+            query.clear()
+            expect(page.locator("#generate")).to_have_attribute("aria-busy", "false")
+            if pending:
+                with page.expect_request_finished(lambda req: req.url.endswith("/api/mix")):
+                    held.pop().continue_()
+            expect(page.locator("#catalog")).to_have_text("曲库")
+            expect(page.locator("#library-status")).to_be_hidden()
+            expect(query).to_be_focused()
+            page.click("#catalog")
+            expect(page.locator("#results .result")).to_have_count(100)
+        self.assertFalse(self.errors)
+
     def test_slow_selection_does_not_steal_focus_or_switch_the_queue(self):
         from playwright.sync_api import expect
 

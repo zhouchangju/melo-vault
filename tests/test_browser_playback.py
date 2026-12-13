@@ -59,7 +59,8 @@ class BrowserFixture(unittest.TestCase):
         page = context.new_page()
         page.set_default_timeout(8000)
         page.on("pageerror", lambda error: self.errors.append(str(error)))
-        page.on("request", lambda req: self.assertTrue(req.url.startswith(self.url), "unexpected external request"))
+        page.on("request", lambda req: self.assertTrue(
+            req.url.startswith((self.url, "blob:" + self.url)), "unexpected external request"))
         page.goto(self.url)
         page.fill("#password", self.password)
         page.click("#login")

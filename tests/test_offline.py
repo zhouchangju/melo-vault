@@ -15,11 +15,11 @@ from tests.test_browser_playback import BrowserFixture, wait_for
 from tests.test_relay import Upstream
 
 
-def tone(level):
+def tone(level, seconds=60):
     data = io.BytesIO()
     with wave.open(data, "wb") as stream:
         stream.setparams((1, 1, 24000, 0, "NONE", "not compressed"))
-        stream.writeframes(bytes([level]) * 24000 * 60)
+        stream.writeframes(bytes([level]) * round(24000 * seconds))
     return data.getvalue()
 
 
@@ -106,6 +106,176 @@ class OfflineBrowserTest(BrowserFixture):
     def start_track(self, page, title):
         page.get_by_role("button", name=f"播放 {title}", exact=True).click()
         self.playing(page)
+
+    def early_end(self, page, duration="0", position="0"):
+        page.locator("#audio").evaluate(f"""a => {{
+          a.pause();
+          for (const [key, value] of Object.entries({{ended: true, duration: {duration}, currentTime: {position}}})) {{
+            Object.defineProperty(a, key, {{configurable: true, value}});
+            a.addEventListener('loadstart', () => delete a[key], {{once: true}});
+          }}
+          a.dispatchEvent(new Event('ended'));
+          a.dispatchEvent(new Event('ended'));
+        }}""")
+
+    def test_false_end_retries_only_the_verified_original_once(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.browser, "iPhone 13")
+        self.upstream.release_second.set()
+        updates = []
+        page.on("request", lambda req: updates.append(req.post_data_json)
+                if req.url.endswith("/api/transport") else None)
+        page.click("#play-all")
+        self.playing(page)
+        title = page.inner_text("#now-title")
+        self.assertFalse(page.locator("#audio").evaluate("a => a.src.startsWith('blob:')"))
+        self.early_end(page)
+        expect(page.locator("#player-status")).to_contain_text("原件已就绪")
+        expect(page.locator("#now-title")).to_have_text(title)
+        self.assertFalse(page.request.get(self.url + "api/state").json()["playing"])
+        page.click("#play")
+        self.playing(page)
+        self.assertTrue(page.locator("#audio").evaluate("a => a.src.startsWith('blob:')"))
+        page.click("#play")
+        page.click("#play")
+        self.playing(page)
+        self.early_end(page, "0.078", "0.078")
+        expect(page.locator("#player-status")).to_contain_text("下一首")
+        expect(page.locator("#now-title")).to_have_text(title)
+        self.assertFalse(any(update.get("ended") or update.get("index") for update in updates))
+        self.assertFalse(page.locator("#audio").evaluate("a => a.hasAttribute('src')"))
+        page.click("#next")
+        self.playing(page)
+        expect(page.locator("#now-title")).not_to_have_text(title)
+        self.assertFalse(self.errors)
+
+    def test_recovery_keeps_progress_and_rejects_an_unknown_short_prefix(self):
+        from playwright.sync_api import expect
+
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, self.upstream.server_key, [
+                {"id": "two", "title": "无时长", "duration": None},
+            ])
+        self.upstream.release_second.set()
+        page = self.page(self.browser, "iPhone 13")
+        self.start_track(page, "单曲 A")
+        self.early_end(page, "30", "30")
+        expect(page.locator("#player-status")).to_contain_text("原件已就绪")
+        wait_for(page, """async () => (await (await fetch('/api/state')).json()).position_ms === 30000""")
+        page.click("#play")
+        wait_for(page, "document.querySelector('#audio').currentTime > 30.1 && !document.querySelector('#audio').paused")
+        self.start_track(page, "无时长")
+        self.early_end(page, "0.078", "0.078")
+        expect(page.locator("#player-status")).to_contain_text("原件已就绪")
+        expect(page.locator("#now-title")).to_have_text("无时长")
+        self.assertFalse(self.errors)
+
+    def test_resuming_beyond_a_truncated_stream_retries_at_shared_position(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.browser, "iPhone 13")
+        self.start_track(page, "单曲 A")
+        page.click("#play")
+        page.locator("#seek").evaluate("""seek => {
+          seek.value = 30000;
+          seek.dispatchEvent(new Event('change'));
+        }""")
+        wait_for(page, """async () => (await (await fetch('/api/state')).json()).position_ms === 30000""")
+        normal = self.upstream.stream
+
+        def truncated(nav_id, range_header=None):
+            if range_header:
+                with patch.dict(self.upstream.originals, {"one": tone(128, 0.078)}):
+                    return normal(nav_id, range_header)
+            return normal(nav_id)
+
+        with patch.object(self.upstream, "stream", truncated):
+            other = self.page(self.browser, "iPhone 13")
+            other.click("#claim")
+            expect(other.locator("#player-status")).to_contain_text("原件已就绪")
+            self.assertEqual(other.request.get(self.url + "api/state").json()["position_ms"], 30000)
+            other.click("#play")
+            wait_for(other, "document.querySelector('#audio').currentTime > 30.1 && !document.querySelector('#audio').paused")
+        self.assertFalse(self.errors)
+
+    def test_short_and_unknown_length_songs_finish_once_but_manual_seek_does_not(self):
+        from playwright.sync_api import expect
+
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, self.upstream.server_key, [
+                {"id": "two", "title": "短曲", "duration": 0.5},
+                {"id": "one", "title": "无时长", "duration": None},
+                {"id": "bad", "title": "长曲", "duration": 60},
+            ])
+        self.upstream.release_second.set()
+        self.upstream.originals.update(two=tone(129, 0.5), one=tone(128, 0.5))
+        page = self.page(self.browser)
+        updates = []
+        page.on("request", lambda req: updates.append(req.post_data_json)
+                if req.url.endswith("/api/transport") else None)
+        page.click("#play-all")
+        expect(page.locator("#now-title")).to_have_text("长曲")
+        self.playing(page)
+        page.locator("#audio").evaluate("a => a.dispatchEvent(new Event('ended'))")
+        page.locator("#seek").evaluate("""seek => {
+          seek.value = seek.max;
+          seek.dispatchEvent(new Event('change'));
+        }""")
+        wait_for(page, "document.querySelector('#audio').ended")
+        expect(page.locator('#play[aria-label="播放"]')).to_be_enabled()
+        self.assertEqual([u["index"] for u in updates if u.get("ended")], [0, 1])
+        expect(page.locator("#player-status")).to_be_hidden()
+        self.assertFalse(self.errors)
+
+    def test_changing_song_cancels_recovery_after_shuffle(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.browser)
+        page.click("#play-all")
+        self.playing(page)
+        title = page.inner_text("#now-title")
+        page.evaluate("""() => {
+          const normal = window.fetch;
+          window.fetch = async (url, options) => {
+            if (url === '/api/transport' && JSON.parse(options.body).action === 'reorder') {
+              await new Promise(resolve => window.releaseShuffle = resolve);
+            }
+            if (url === '/api/cache-index') {
+              window.recoverySignal = options.signal;
+              return new Promise((_, reject) =>
+                options.signal.addEventListener('abort', () => reject(options.signal.reason)));
+            }
+            return normal(url, options);
+          };
+        }""")
+
+        page.click("#shuffle")
+        wait_for(page, "!!window.releaseShuffle")
+        self.early_end(page, "0.078", "0.078")
+        page.evaluate("window.releaseShuffle()")
+        expect(page.locator("#player-status")).to_contain_text("正在校验")
+        expect(page.locator("#play")).to_be_disabled()
+        expect(page.locator("#now-title")).to_have_text(title)
+        page.click("#next")
+        self.playing(page)
+        self.assertTrue(page.evaluate("window.recoverySignal.aborted"))
+        expect(page.locator("#now-title")).not_to_have_text(title)
+        expect(page.locator("#player-status")).to_be_hidden()
+        self.assertFalse(self.errors)
+
+    def test_bad_original_after_false_end_cannot_repeat_or_advance(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.browser)
+        self.start_track(page, "校验失败")
+        page.click("#repeat")
+        page.click("#repeat")
+        self.early_end(page, "Infinity", "NaN")
+        expect(page.locator("#player-status")).to_contain_text("下一首")
+        expect(page.locator("#now-title")).to_have_text("校验失败")
+        self.assertTrue(page.locator("#audio").evaluate("a => a.paused && !a.hasAttribute('src')"))
+        self.assertFalse(self.errors)
 
     def test_normal_playback_is_reused_and_cold_offline_playback_stays_local(self):
         from playwright.sync_api import expect
@@ -227,11 +397,21 @@ class OfflineBrowserTest(BrowserFixture):
         page.context.set_offline(True)
         page.reload()
         expect(page.locator("#offline-library")).to_be_visible()
+        page.locator("#audio").evaluate("""a => a.addEventListener('playing', event =>
+          event.stopImmediatePropagation(), {capture: true, once: true})""")
         page.locator("#offline-playlist button").first.click()
         self.playing(page)
+        before = len(self.writes)
+        self.early_end(page, "60", "0.1")
+        expect(page.locator("#player-status")).to_contain_text("原件已就绪")
+        expect(page.locator("#offline-playlist li").first).to_have_attribute("aria-current", "true")
+        page.click("#play")
+        self.playing(page)
+        self.assertTrue(page.locator("#audio").evaluate("a => a.src.startsWith('blob:')"))
         page.locator("#audio").evaluate("a => { a.currentTime = a.duration - 0.15; }")
         expect(page.locator("#offline-playlist li").nth(1)).to_have_attribute("aria-current", "true")
         self.playing(page)
+        self.assertEqual(len(self.writes), before)
         self.assertFalse(self.errors)
 
     def test_offline_logout_revokes_session_when_server_returns(self):

@@ -45,6 +45,7 @@ let pane = "library";
 let navigation = 0;
 let catalogLoading = false;
 let selectionRequest = 0;
+let failedSearchRequest = null;
 let selectionPending = null;
 let waitingProposal = null;
 let savingMix = false;
@@ -636,12 +637,15 @@ function openProposal(next) {
   }
 }
 
-function restoreCatalog() {
+function restoreLibrary(next) {
   supersedeSelection();
-  const previous = proposal.query?.nextView === "saved" ? libraryProposal : catalogProposal;
-  libraryProposal = previous;
-  showProposal(previous);
+  libraryProposal = next;
+  showProposal(next);
   changePane("library");
+}
+
+function restoreCatalog() {
+  restoreLibrary(proposal.query?.nextView === "saved" ? libraryProposal : catalogProposal);
 }
 
 for (const [name, id] of Object.entries(panes)) {
@@ -1173,7 +1177,10 @@ async function selectMix({ body, title, nextView, originalSpec }, successMessage
     }
     notice("library-status", successMessage, 2400);
   } catch (error) {
-    if (currentSession === session && number === selectionRequest) notice("library-status", error.message);
+    if (currentSession === session && number === selectionRequest) {
+      if (nextView === "request") failedSearchRequest = number;
+      notice("library-status", error.message);
+    }
   } finally {
     setBusy(work, false);
     if (currentSession === session && number === selectionRequest) {
@@ -1192,10 +1199,23 @@ function reroll() {
   });
 }
 
+function resetSearch() {
+  byId("request").value = "";
+  restoreLibrary(catalogProposal);
+}
+
+function onSearchInput(event) {
+  if (pane !== "library" || event.isComposing || event.target.value.trim()) return;
+  const selection = selectionPending || waitingProposal?.query || proposal.query;
+  if (selection?.nextView === "request" || failedSearchRequest === selectionRequest) resetSearch();
+}
+
+byId("request").addEventListener("input", onSearchInput);
+byId("request").addEventListener("compositionend", onSearchInput);
 byId("mix-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const phrase = byId("request").value.trim();
-  if (!phrase) return;
+  if (!phrase) return resetSearch();
   if (phrase === "换一批" && proposal.spec) reroll();
   else selectMix({ body: { text: phrase }, title: "为你选的歌", nextView: "request" });
 });
@@ -1303,7 +1323,8 @@ function track() {
 
 function readPosition() {
   if (positionTarget) return positionTarget.ms;
-  if (media?.key === track()?.key && audio.readyState >= 1) {
+  if (media?.key === track()?.key && audio.readyState >= 1 && Number.isFinite(audio.currentTime)
+      && media?.phase !== "retry") {
     return Math.max(0, Math.round(audio.currentTime * 1000));
   }
   return state.position_ms;
@@ -1469,7 +1490,7 @@ function renderPlayer() {
       { opacity: .4, transform: "scale(.86)" }, { opacity: 1, transform: "none" },
     ], 160);
   }
-  play.disabled = busy || !stateAvailable || !display || (!!item && !local);
+  play.disabled = busy || media?.phase === "recovering" || !stateAvailable || !display || (!!item && !local);
   for (const id of ["prev", "next", "repeat", "shuffle"]) {
     byId(id).disabled = busy || !local || !item;
   }
@@ -1513,7 +1534,7 @@ function renderOfflinePlayer() {
   byId("transport").hidden = false;
   byId("timeline").hidden = !item;
   const play = byId("play");
-  play.disabled = !offline.tracks.length;
+  play.disabled = media?.phase === "recovering" || !offline.tracks.length;
   play.title = playing ? "暂停" : "播放";
   play.setAttribute("aria-label", play.title);
   play.querySelector("use").setAttribute("href", playing ? "#icon-pause" : "#icon-play");
@@ -1555,6 +1576,7 @@ function stopLocal(unload = false) {
   positionTarget = null;
   seekEditing = false;
   media?.cancel();
+  if (media?.blobURL) URL.revokeObjectURL(media.blobURL);
   media = null;
   audio.pause();
   audio.muted = false;
@@ -1721,17 +1743,31 @@ function flushReport() {
   });
 }
 
-function startPlayback(item) {
+function prepareMedia(item) {
   positionTarget = null;
-  media?.cancel();
-  audio.muted = true;
-  const source = "/api/audio?" + new URLSearchParams({ key: item.key, nav_id: item.nav_id });
-  const sameSource = audio.getAttribute("src") === source && !audio.error;
+  const source = offline?.local ? "/.melo-offline/" + item.sha256
+    : "/api/audio?" + new URLSearchParams({ key: item.key, nav_id: item.nav_id });
+  const sameSource = media?.source === source && !audio.error
+    && audio.getAttribute("src") === (media.blobURL || source);
+  const resume = sameSource && media.phase !== "retry";
   const flowing = sameSource && !audio.paused && !audio.ended && !!media?.flowing;
-  if (!sameSource) audio.src = source;
+  if (sameSource) media.cancel();
+  else {
+    if (media) stopLocal();
+    audio.src = source;
+  }
+  media = {
+    key: item.key, source, blobURL: media?.blobURL, resume, flowing,
+    phase: "arming", cancel: () => {},
+  };
+  return media;
+}
+
+function startPlayback(item) {
+  const token = prepareMedia(item);
+  audio.muted = true;
   let cancel = () => {};
-  const token = { key: item.key, cancel: () => cancel(), phase: "arming", failed: false, flowing };
-  media = token;
+  token.cancel = () => cancel();
   // Keep the track muted until the seek finishes.
   token.started = new Promise((resolve) => {
     const timer = window.setTimeout(() => resolve(false), 10_000);
@@ -1768,7 +1804,7 @@ function startPlayback(item) {
 function setPosition(ms) {
   const duration = Number.isFinite(audio.duration) ? audio.duration : Infinity;
   const time = Math.min(duration, Math.max(0, ms / 1000));
-  if (media) media.seekedToEnd = time === duration;
+  if (media) media.seekedToEnd = media.phase !== "arming" && duration > 0 && time === duration;
   audio.currentTime = time;
 }
 
@@ -1777,17 +1813,20 @@ async function finishPlayback(token, position) {
   positionTarget = { ms: position };
   let ready = !token.failed && await token.waitFor(["loadedmetadata"], () => audio.readyState >= 1);
   if (media !== token || !owns()) return false;
-  if (ready) ready = await token.waitFor(["seeked"], () => !audio.seeking, () => setPosition(position));
+  if (ready && !audio.ended && (position || token.resume)) {
+    ready = await token.waitFor(["seeked"], () => !audio.seeking, () => setPosition(position));
+  }
   if (media !== token || !owns()) return false;
   positionTarget = null;
-  if (!ready || token.failed || !await token.started || media !== token || !owns() || pageHidden) return false;
+  const started = ready && !token.failed && !audio.ended && await token.started;
+  if (media !== token || !owns() || pageHidden || (!started && !audio.ended)) return false;
   token.phase = "active";
   audio.muted = false;
-  return !audio.paused && !audio.ended;
+  return !audio.paused || audio.ended;
 }
 
 function playFailure() {
-  stopLocal();
+  stopLocal(true);
   notice("player-status", "这首歌暂时播不出来。可以点播放重试，或切到下一首。");
 }
 
@@ -1805,6 +1844,7 @@ async function localPlay(index, position = 0) {
   pending = null;
   if (owns() && epoch === state.epoch && !pageHidden) {
     if (!ok) playFailure();
+    else if (audio.ended) return finishTrack();
     renderPlayer();
     report();
   } else {
@@ -1859,7 +1899,8 @@ async function remotePlay(action, fields) {
     if (pending === task) {
       pending = null;
       renderPlayer();
-      report();
+      if (audio.ended && media?.phase === "active") finishTrack();
+      else report();
     }
   }
 }
@@ -1895,7 +1936,8 @@ function playProposal(proposedIndex, items = proposal.items) {
 }
 
 function pause() {
-  if (!owns() || pending) return;
+  if (!offline?.local && (!owns() || pending)) return;
+  if (media?.phase === "recovering") playFailure();
   audio.pause();
   renderPlayer();
   report();
@@ -2015,7 +2057,10 @@ byId("seek").addEventListener("blur", () => {
 for (const name of ["timeupdate", "durationchange"]) {
   audio.addEventListener(name, () => {
     if (offline?.local) renderOfflineTimeline();
-    else if (signedIn && !pending) renderTimeline();
+    else if (signedIn && !pending) {
+      if (owns() && media?.phase === "active" && isPlaying() && !audio.seeking) media.lastMs = readPosition();
+      renderTimeline();
+    }
   });
 }
 audio.addEventListener("waiting", () => {
@@ -2025,6 +2070,7 @@ audio.addEventListener("waiting", () => {
 for (const event of ["seeking", "seeked", "volumechange"]) audio.addEventListener(event, renderDiscSpin);
 audio.addEventListener("playing", () => {
   if (offline?.local) {
+    if (media && !audio.paused && !audio.ended) media.phase = "active";
     notice("player-status");
     renderOfflinePlayer();
     return;
@@ -2046,11 +2092,106 @@ audio.addEventListener("pause", () => {
     report();
   }
 });
+
+const minimumUnverifiedMs = 250;
+
+function credibleEnd(item) {
+  const { currentTime, duration } = audio;
+  if (!Number.isFinite(currentTime) || !Number.isFinite(duration) || currentTime <= 0 || duration <= 0) return false;
+  const expected = item.duration || 0;
+  if (!expected && duration * 1000 < minimumUnverifiedMs && !media.blobURL) return false;
+  const tolerance = Math.min(expected / 2, Math.max(1, expected * 0.1));
+  return Math.abs(duration - currentTime) <= Math.min(1, duration * 0.1) && duration >= expected - tolerance;
+}
+
+async function verifiedOriginal(item, source, signal) {
+  const options = { cache: "no-store", signal };
+  if (!offline?.local) {
+    const response = await fetch("/api/cache-index", options);
+    if (!response.ok) throw new Error();
+    const index = await response.json();
+    item = index.items.find(entry => entry.key === item.key && entry.nav_id === item.nav_id && entry.playable);
+  }
+  if (!Number.isSafeInteger(item?.size) || item.size <= 0 || item.size > 64 * 1024 ** 2
+      || !/^[0-9a-f]{64}$/.test(item.sha256)) throw new Error();
+  const response = await fetch(source, options);
+  const length = response.headers.get("Content-Length");
+  if (response.status !== 200 || !response.body || (length && Number(length) !== item.size)) throw new Error();
+  const reader = response.body.getReader();
+  const bytes = new Uint8Array(item.size);
+  let offset = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (offset + value.byteLength > item.size) throw new Error();
+    bytes.set(value, offset);
+    offset += value.byteLength;
+  }
+  if (offset !== item.size) throw new Error();
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  if (Array.from(digest, b => b.toString(16).padStart(2, "0")).join("") !== item.sha256) throw new Error();
+  return new Blob([bytes], { type: response.headers.get("Content-Type") || "" });
+}
+
+async function recoverTrack(item, token) {
+  if (!offline?.local) {
+    const elapsed = Math.max(readPosition(), token.lastMs || 0);
+    if (elapsed >= minimumUnverifiedMs && elapsed > state.position_ms) {
+      state = { ...state, position_ms: elapsed };
+    }
+  }
+  if (token.blobURL) {
+    playFailure();
+    renderPlayer();
+    report();
+    return;
+  }
+  token.phase = "recovering";
+  const controller = new AbortController();
+  token.cancel = () => controller.abort();
+  const timeout = setTimeout(token.cancel, 60_000);
+  audio.pause();
+  audio.removeAttribute("src");
+  audio.load();
+  notice("player-status", "播放提前结束，正在校验原件…");
+  renderPlayer();
+  report();
+  try {
+    const blob = await verifiedOriginal(item, token.source, controller.signal);
+    if (media !== token) return;
+    if (controller.signal.aborted) throw new Error();
+    token.blobURL = URL.createObjectURL(blob);
+    token.phase = "retry";
+    audio.src = token.blobURL;
+    renderPlayer();
+    notice("player-status", "原件已就绪，点播放重试，或切到下一首。");
+  } catch {
+    if (media === token) {
+      playFailure();
+      renderPlayer();
+    }
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+  }
+}
+
 async function finishTrack() {
-  if (!owns() || pending || pageHidden || media?.phase !== "active" || !audio.ended) return;
+  const local = offline?.local;
+  const item = local ? local.item : track();
+  const awaitingOfflinePlay = local && (media?.phase === "arming" || media?.phase === "retry");
+  if ((!local && (!owns() || pending)) || pageHidden || (!awaitingOfflinePlay && media?.phase !== "active")
+      || !item || media.key !== item.key || !audio.ended) return;
+  media.phase = "ended";
   if (media.seekedToEnd) {
     renderPlayer();
     report();
+    return;
+  }
+  if (!credibleEnd(item)) return recoverTrack(item, media);
+  if (local) {
+    if (!byId("next").disabled) offline.move(1);
+    else renderOfflinePlayer();
     return;
   }
   const epoch = state.epoch;
@@ -2076,18 +2217,14 @@ async function finishTrack() {
   else if (state.index < state.items.length - 1 || state.repeat === "all") move(state.index + 1);
 }
 audio.addEventListener("ended", () => {
-  if (offline?.local) {
-    if (!byId("next").disabled) offline.move(1);
-    else renderOfflinePlayer();
-    return;
-  }
   renderDiscSpin();
   finishTrack();
 });
 audio.addEventListener("error", () => {
   if (offline?.local) {
+    if (audio.error && media?.blobURL) playFailure();
+    else if (audio.error) notice("player-status", "这台设备无法播放此原件。");
     renderOfflinePlayer();
-    if (audio.error) notice("player-status", "这台设备无法播放此原件。");
     return;
   }
   renderDiscSpin();
@@ -2113,6 +2250,7 @@ window.addEventListener("pagehide", () => {
   pageHidden = true;
   reportPending = null;
   saveOnExit();
+  if (media?.phase === "recovering") playFailure();
   audio.pause();
   renderDiscSpin();
 });
@@ -2136,7 +2274,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) poll
 if ("mediaSession" in navigator) {
   const handlers = {
     play: () => offline?.local ? (audio.paused && offline.toggle()) : localPlay(state.index, audio.ended ? 0 : readPosition()),
-    pause: () => offline?.local ? audio.pause() : pause(),
+    pause,
     previoustrack: () => offline?.local ? offline.move(-1) : previous(),
     nexttrack: () => offline?.local ? offline.move(1) : move(state.index + 1),
     seekto: ({ seekTime }) => offline?.local ? setPosition(seekTime * 1000) : seekTo(seekTime * 1000),
@@ -2156,6 +2294,8 @@ if ("mediaSession" in navigator) {
 
 const offline = typeof createMeloOffline === "function" ? createMeloOffline({
   audio,
+  prepareMedia,
+  stopAudio: () => stopLocal(true),
   getTargets: () => ({
     song: track() || previewTrack(),
     mix: proposal.spec ? proposal.items.filter((item) => item.playable) : [],

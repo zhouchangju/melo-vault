@@ -1,6 +1,6 @@
 "use strict";
 
-function createMeloOffline({ audio, getTargets, refreshPlayer, returnToLogin }) {
+function createMeloOffline({ audio, prepareMedia, stopAudio, getTargets, refreshPlayer, returnToLogin }) {
   if (!window.isSecureContext || !navigator.serviceWorker || !window.indexedDB) return null;
 
   const $ = (id) => document.getElementById(id);
@@ -160,12 +160,6 @@ function createMeloOffline({ audio, getTargets, refreshPlayer, returnToLogin }) 
     renderSheet();
   }
 
-  function stopAudio() {
-    audio.pause();
-    audio.removeAttribute("src");
-    audio.load();
-  }
-
   function closeLocal() {
     if (!local) return;
     local = null;
@@ -221,8 +215,9 @@ function createMeloOffline({ audio, getTargets, refreshPlayer, returnToLogin }) 
   function choose(item) {
     if (!local || !item) return;
     local.item = item;
+    const token = prepareMedia(item);
     audio.muted = false;
-    audio.src = "/.melo-offline/" + item.sha256;
+    if (token.resume) audio.currentTime = 0;
     audio.play().catch(() => {});
     renderLocalList();
     refreshPlayer();
@@ -237,6 +232,7 @@ function createMeloOffline({ audio, getTargets, refreshPlayer, returnToLogin }) 
   function toggle() {
     if (!local) return;
     if (!local.item) choose(inventory.tracks[0]);
+    else if (audio.ended || !audio.hasAttribute("src")) choose(local.item);
     else if (audio.paused) audio.play().catch(() => {});
     else audio.pause();
   }
