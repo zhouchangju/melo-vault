@@ -14,10 +14,10 @@
 
 ```sh
 melo lyrics align "/path/to/track.flac" \
-  --python /opt/homebrew/anaconda3/bin/python3 --language zh
+  --python /path/to/mlx-env/bin/python3 --language zh
 
 melo --json lyrics align "/path/to/album" \
-  --python /opt/homebrew/anaconda3/bin/python3 \
+  --python /path/to/mlx-env/bin/python3 \
   --model "/path/to/local/whisper/model" --apply
 ```
 
@@ -33,7 +33,7 @@ melo --json lyrics align "/path/to/album" \
 
 ```sh
 melo lyrics align "/path/to/track.flac" --vocals "/path/to/vocals.wav" \
-  --python /opt/homebrew/anaconda3/bin/python3 --apply
+  --python /path/to/mlx-env/bin/python3 --apply
 ```
 
 也可以在模型 Python 环境中准备 Demucs，并把预先下载的权重和模型定义放进本地目录。加 `--separate "/path/to/demucs-models"` 会先分离主唱，默认模型为 `htdemucs`。可用 `--separation-model` 选择目录里的其他模型。主唱音轨存放在临时目录，命令结束时清除。

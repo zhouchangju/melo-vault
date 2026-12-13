@@ -37,8 +37,8 @@ A received scrobble counts as one play, with retries collapsed by track and sour
 Run from the repository root. The live test starts Navidrome v0.65.0 on loopback with a generated config and disposable database, users, and audio. It loads the actual package and invokes OpenSubsonic playback reports. It checks all playback event types, excludes an ungranted account, and imports the resulting log twice.
 
 ```sh
-rtk proxy python3 plugin/package.py
-MELO_TEST_NAVIDROME=/path/to/navidrome rtk proxy python3 -m unittest -v \
+python3.12 plugin/package.py
+MELO_TEST_NAVIDROME=/path/to/navidrome python3.12 -m unittest -v \
   tests.test_listening tests.test_listening_live
 ```
 
