@@ -24,7 +24,7 @@ from threading import Lock
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
-from . import catalog, db, relay_state
+from . import audio_index, catalog, db, relay_state
 from .mix_spec import NO_RECORDING_YEARS, MixSpec, require_text
 from .mixes import _resolve_playlists
 from .relay_state import RequestError, boolean, integer, text
@@ -33,6 +33,10 @@ _STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/offline.js": ("offline.js", "text/javascript; charset=utf-8"),
+    "/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
 _WEB = Path(__file__).with_name("web")
 _SESSION = "melo_relay_session"
@@ -91,7 +95,9 @@ def _private_origin(home, port):
         origin.scheme not in ("http", "https") or not hostname
         or origin.username is not None or origin.password is not None
         or origin.path not in ("", "/") or origin.query or origin.fragment
-        or origin.port not in (None, 4533, port)
+        or any(ord(char) < 33 or ord(char) == 127 or char in "?#\\" for char in value)
+        or origin.netloc.endswith(":")
+        or origin.port not in (None, 443, 4533, port)
     ):
         raise ValueError("私网接力地址无效")
     if hostname in {"localhost", "127.0.0.1", "::1"}:
@@ -101,11 +107,15 @@ def _private_origin(home, port):
     except ValueError:
         if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,}ts\.net", hostname):
             raise ValueError("私网接力地址必须属于 Tailscale") from None
+        if origin.scheme == "https" and origin.port in (None, 443):
+            return (f"{hostname}:443" if origin.port else hostname), "https"
         host = hostname
     else:
         if ip not in _TAILSCALE_V4 and ip not in _TAILSCALE_V6:
             raise ValueError("私网接力地址必须属于 Tailscale")
         host = f"[{ip}]" if ip.version == 6 else str(ip)
+    if origin.port == 443 and port != 443:
+        raise ValueError("私网接力地址无效")
     return f"{host}:{port}", origin.scheme
 
 
@@ -198,11 +208,16 @@ class RelayServer(ThreadingHTTPServer):
             }
             private = _private_origin(self.home, actual_port)
             if private:
-                hostname, scheme = private
-                self.hosts[hostname] = scheme
+                authority, scheme = private
+                self.hosts[authority] = scheme
+                if scheme == "https" and authority.endswith(".ts.net:443"):
+                    self.hosts[authority.removesuffix(":443")] = scheme
+                elif scheme == "https" and authority.endswith(".ts.net"):
+                    self.hosts[f"{authority}:443"] = scheme
+                    self.hosts[f"{authority}:{actual_port}"] = scheme
             for authority, scheme in list(self.hosts.items()):
                 if actual_port == (443 if scheme == "https" else 80):
-                    self.hosts[authority.rsplit(":", 1)[0]] = scheme
+                    self.hosts[authority.removesuffix(f":{actual_port}")] = scheme
         except (OSError, ValueError):
             self.server_close()
             raise ValueError("无法读取有效的私网接力地址") from None
@@ -236,7 +251,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", (
             "default-src 'none'; script-src 'self'; style-src 'self'; "
-            "img-src 'self'; media-src 'self'; connect-src 'self'; "
+            "img-src 'self'; media-src 'self' blob:; connect-src 'self'; "
+            "worker-src 'self'; manifest-src 'self'; "
             "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         ))
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -285,8 +301,12 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _check_origin(self, *, required):
         origins = self.headers.get_all("Origin", [])
-        expected = f"{self.server.hosts[self.host]}://{self.host}"
-        if (required or origins) and origins != [expected]:
+        scheme = self.server.hosts[self.host]
+        expected = {f"{scheme}://{self.host}"}
+        explicit_https = f"{self.host}:443"
+        if scheme == "https" and self.server.hosts.get(explicit_https) == "https":
+            expected.add(f"https://{explicit_https}")
+        if (required or origins) and (len(origins) != 1 or origins[0] not in expected):
             raise RequestError(403, "请求来源不受信任")
 
     def _route(self):
@@ -294,6 +314,10 @@ class RelayHandler(BaseHTTPRequestHandler):
         if len(hosts) != 1 or hosts[0].lower() not in self.server.hosts:
             raise RequestError(403, "接力地址不受信任")
         self.host = hosts[0].lower()
+        if self.server.hosts[self.host] == "https":
+            canonical = self.host.removesuffix(":443")
+            if self.server.hosts.get(canonical) == "https":
+                self.host = canonical
         try:
             url = urlsplit(self.path)
         except ValueError:
@@ -332,6 +356,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             return
 
         operations = {
+            ("GET", "/api/cache-index"): self._cache_index,
             ("GET", "/api/home"): self._home,
             ("GET", "/api/state"): self._state,
             ("POST", "/api/mix"): self._mix,
@@ -429,6 +454,23 @@ class RelayHandler(BaseHTTPRequestHandler):
             "tracks": len(rows), "playable": len(playable), "mixes": mixes.names(conn),
             "items": playable[:_PLAYABLE_LIMIT],
         }
+
+    def _cache_index(self, conn, body):
+        client = self.server.client
+        scope = audio_index.scope_for(client)
+        if client is None:
+            return {"scope": scope, "items": []}
+        tracks = catalog.tracks(conn, server_key=client.server_key)
+        entries = audio_index.current_entries(self.server.home, client, tracks)
+        items = []
+        if entries:
+            tracks = [track for track in tracks if track["nav_key"] in entries]
+            by_id = {track["nav_id"]: entries[track["nav_key"]] for track in tracks}
+            fields = ("key", "nav_id", "title", "artists", "album", "duration", "playable")
+            for row in self._catalog(conn, playback_keys=True, tracks=tracks).values():
+                if row["playable"]:
+                    items.append({field: row[field] for field in fields} | by_id[row["nav_id"]])
+        return {"scope": scope, "items": items}
 
     def _mix(self, conn, body):
         source = body.keys() & {"text", "name", "spec"}
@@ -594,8 +636,19 @@ class RelayHandler(BaseHTTPRequestHandler):
             raise _media_error() from None
         return self._home(conn, body)
 
+    def _queue_response(self, playback):
+        known = self.headers.get("X-Melo-Queue")
+        if known is None:
+            return playback
+        raw = json.dumps(playback["items"], ensure_ascii=False, allow_nan=False, sort_keys=True)
+        revision = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        if known == revision:
+            del playback["items"]
+        playback["queue_revision"] = revision
+        return playback
+
     def _state(self, conn, body):
-        return relay_state.read(conn, self.server.account).public()
+        return self._queue_response(relay_state.read(conn, self.server.account).public())
 
     def _playback_lookup(self, conn, queued_ids):
         rows = self._catalog(conn, playback_keys=True)
@@ -632,7 +685,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                     )
                 except (OSError, ValueError):
                     playback["reporting_warning"] = "接力状态已保存，音乐服务的播放记录上报失败。"
-        return playback
+        return self._queue_response(playback)
 
     def _audio(self, query):
         try:
