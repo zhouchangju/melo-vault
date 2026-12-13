@@ -43,6 +43,12 @@ def boolean(body, key, *, default=None):
     return value
 
 
+def _queue_keys(values):
+    if not isinstance(values, list) or not 1 <= len(values) <= _MAX_QUEUE:
+        raise RequestError(400, "播放队列为空或过长")
+    return tuple(text({"key": key}, "key", 256) for key in values)
+
+
 @dataclass
 class Playback:
     epoch: int = 0
@@ -57,6 +63,7 @@ class Playback:
     seq: int = 0
     reported_id: str = ""
     reported_playing: bool = False
+    source_order: list[str] = field(default_factory=list)
 
     def public(self):
         return {
@@ -95,6 +102,7 @@ class Transport:
     shuffle: bool = False
     seq: int = 0
     ended: bool = False
+    source_order: tuple[str, ...] = ()
 
     @classmethod
     def parse(cls, body):
@@ -110,23 +118,22 @@ class Transport:
         )
         if action == "claim":
             return cls(*common)
-        keys = ()
-        seq = 0
-        if action in ("load", "reorder"):
-            raw_keys = body.get("keys")
-            if not isinstance(raw_keys, list) or not 1 <= len(raw_keys) <= _MAX_QUEUE:
-                raise RequestError(400, "播放队列为空或过长")
-            keys = tuple(text({"key": key}, "key", 256) for key in raw_keys)
-        if action in ("update", "reorder"):
-            seq = integer(body, "seq", 1)
+        keys = _queue_keys(body.get("keys")) if action in ("load", "reorder") else ()
+        seq = integer(body, "seq", 1) if action in ("update", "reorder") else 0
+        shuffle = boolean(body, "shuffle")
         if action == "reorder":
-            return cls(*common, keys, integer(body, "index"), shuffle=boolean(body, "shuffle"), seq=seq)
+            return cls(*common, keys, integer(body, "index"), shuffle=shuffle, seq=seq)
+        source_order = ()
+        if action == "load" and "source_order" in body:
+            source_order = _queue_keys(body["source_order"])
+            if not shuffle or Counter(source_order) != Counter(keys):
+                raise RequestError(400, "原顺序必须与随机播放队列包含相同曲目")
         repeat = text(body, "repeat", 3)
         if repeat not in ("off", "one", "all"):
             raise RequestError(400, "循环方式无效")
         return cls(
             *common, keys, integer(body, "index"), integer(body, "position_ms"),
-            boolean(body, "playing"), repeat, boolean(body, "shuffle"), seq, ended,
+            boolean(body, "playing"), repeat, shuffle, seq, ended, source_order,
         )
 
 
@@ -134,6 +141,17 @@ def _playable(track):
     if track is None:
         raise RequestError(422, "队列包含无法播放的曲目")
     return track
+
+
+def _restore_order(source_order, prefix):
+    consumed = Counter(prefix)
+    order = list(prefix)
+    for key in source_order:
+        if consumed[key]:
+            consumed[key] -= 1
+        else:
+            order.append(key)
+    return order
 
 
 def _apply(playback, request, make_lookup):
@@ -175,13 +193,22 @@ def _apply(playback, request, make_lookup):
         ):
             raise RequestError(409, "重排必须保留当前曲目和队列内容", state=playback.public())
         _playable(resolved[playback.index])
+        order = request.keys
+        if request.shuffle and not playback.shuffle:
+            playback.source_order = list(keys)
+        elif not request.shuffle and playback.source_order:
+            order = _restore_order(playback.source_order, keys[:after_current])
+            playback.source_order = []
         by_key = {item["key"]: item for item in items}
-        playback.items = [by_key[key] for key in request.keys]
+        playback.items = [by_key[key] for key in order]
         playback.shuffle, playback.seq = request.shuffle, request.seq
         return []
 
     if request.action == "load":
         items = [_playable(lookup(key)) for key in request.keys]
+        playback.source_order = list(request.source_order)
+    elif not request.shuffle:
+        playback.source_order = []
     if request.index >= len(items):
         raise RequestError(422, "播放位置超出队列")
     if request.ended and request.index != playback.index:

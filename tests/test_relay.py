@@ -306,6 +306,44 @@ class RelayTest(unittest.TestCase):
             ("audio-b", "stopped", 20000), ("audio-b", "starting", 0), ("audio-b", "playing", 0),
         ])
 
+    def test_unshuffle_after_handoff_only_restores_unplayed_occurrences(self):
+        token = self.login()
+        a, b = self.keys["audio-a"], self.keys["audio-b"]
+        original = [a, b, a, b, a]
+        shuffled = [a, a, b, a, b]
+        self.assertEqual(self.transport(token, "load", keys=original)[0], 200)
+        self.assertEqual(self.transport(token, "reorder", epoch=1, index=0, keys=shuffled, shuffle=True)[0], 200)
+        self.assertEqual(self.transport(
+            token, "update", epoch=1, seq=2, index=1, position_ms=1234, shuffle=True,
+        )[0], 200)
+        self.assertEqual(self.transport(token, "claim", epoch=1, device="tablet")[0], 200)
+        reports = list(self.upstream.calls)
+        change = {"epoch": 2, "device": "tablet", "index": 1, "shuffle": False}
+        self.assertEqual(self.transport(token, "reorder", keys=[a, a, b, b], **change)[0], 409)
+        status, _, state = self.transport(token, "reorder", keys=shuffled, **change)
+        self.assertEqual(status, 200)
+        self.assertEqual([item["key"] for item in state["items"]], [a, a, b, b, a])
+        self.assertEqual((state["epoch"], state["index"], state["position_ms"], state["playing"]), (2, 1, 1234, True))
+        self.assertFalse(state["shuffle"])
+        self.assertEqual(self.upstream.calls, reports)
+
+    def test_shuffled_load_validates_original_order_and_accepts_legacy_queues(self):
+        token = self.login()
+        a, b = self.keys["audio-a"], self.keys["audio-b"]
+        shuffled = [b, b, a, a]
+        for invalid in ([a, a, b], [a, a, a, b], [a, None, b, a], "bad"):
+            self.assertEqual(self.transport(
+                token, "load", keys=shuffled, shuffle=True, source_order=invalid,
+            )[0], 400)
+        self.assertEqual(self.transport(
+            token, "load", keys=shuffled, shuffle=True, source_order=[a, b, a, b],
+        )[0], 200)
+        _, _, state = self.transport(token, "reorder", epoch=1, index=0, keys=shuffled, shuffle=False)
+        self.assertEqual([item["key"] for item in state["items"]], [b, a, a, b])
+        self.assertEqual(self.transport(token, "load", epoch=1, keys=shuffled, shuffle=True)[0], 200)
+        _, _, state = self.transport(token, "reorder", epoch=2, index=0, keys=shuffled, shuffle=False)
+        self.assertEqual([item["key"] for item in state["items"]], shuffled)
+
     def test_exact_recording_rebind_keeps_queue_and_playback_occurrence(self):
         token = self.login()
         a, b = self.keys["audio-a"], self.keys["audio-b"]

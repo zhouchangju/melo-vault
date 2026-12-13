@@ -197,11 +197,11 @@ class SelectListenTest(unittest.TestCase):
         expect(page.locator("#result-count")).to_contain_text("仅从可播曲目选出 1 首 · 可播 1 首")
         page.click("#save-toggle")
         page.get_by_role("textbox", name="新歌单名称").fill("练习可播")
-        page.get_by_role("button", name="保存歌单", exact=True).click()
+        page.get_by_role("button", name="保存选歌规则", exact=True).click()
         expect(page.locator("#save-status")).to_contain_text("已保存选歌规则「练习可播」")
         page.click("#save-toggle")
         page.get_by_role("textbox", name="新歌单名称").fill("练习可播")
-        page.get_by_role("button", name="保存歌单", exact=True).click()
+        page.get_by_role("button", name="保存选歌规则", exact=True).click()
         expect(page.locator("#save-status")).to_contain_text("这个歌单名称已存在")
         page.get_by_role("button", name="播放全部").click()
         page.wait_for_function("""() => {

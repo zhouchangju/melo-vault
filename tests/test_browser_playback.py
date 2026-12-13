@@ -314,6 +314,16 @@ class BrowserPlaybackTest(BrowserFixture):
         self.assertEqual(page.locator("#queue-list .track-meta").all_text_contents(), [
             "、".join(item["artists"]) for item in shuffled["items"]
         ])
+        page.click("#shuffle")
+        page.locator('#shuffle[aria-pressed="false"]').wait_for()
+        restored = page.request.get(self.url + "api/state").json()
+        self.assertEqual(restored["items"], original["items"])
+        self.assertEqual(restored["epoch"], original["epoch"])
+        self.assertEqual(page.locator("#queue-list .track-title").all_text_contents(), [
+            item["title"] for item in original["items"]
+        ])
+        page.click("#shuffle")
+        page.locator('#shuffle[aria-pressed="true"]').wait_for()
         before_end = [call.kwargs["state"] for call in self.reports.call_args_list if call.args == ("reportPlayback",)]
         self.assertEqual([state for state in before_end if state in ("starting", "stopped")], ["starting"])
         self.assertEqual(shuffled["epoch"], original["epoch"])

@@ -32,26 +32,107 @@
     <symbol id="icon-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/></symbol>
     <symbol id="icon-eye" viewBox="0 0 24 24"><path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/></symbol>
     <symbol id="icon-eye-off" viewBox="0 0 24 24"><path d="m3 3 18 18M10 6a11 11 0 0 1 2 0c6 0 10 6 10 6a15 15 0 0 1-2 2.5M6 8a16 16 0 0 0-4 4s4 6 10 6a11 11 0 0 0 4-.8"/></symbol>
+    <symbol id="cover-blue" viewBox="0 0 120 120">
+      <defs>
+       <pattern id="cover-blue-sky-lines" width="4" height="2.3" patternUnits="userSpaceOnUse"><path d="M0 1h4" stroke="#1d4751" stroke-opacity=".48" stroke-width=".6"/></pattern>
+       <pattern id="cover-blue-ink" width="3" height="3" patternTransform="rotate(28)" patternUnits="userSpaceOnUse"><path d="M0 0v3" stroke="#efd09a" stroke-opacity=".6" stroke-width=".8"/></pattern>
+       <linearGradient id="cover-blue-air" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#689897"/><stop offset="0.7" stop-color="#eedfbb"/><stop offset="1" stop-color="#f2c98d"/></linearGradient>
+      </defs>
+      <path fill="url(#cover-blue-air)" d="M0 0h120v68H0z"/>
+      <circle cx="79" cy="34" r="17" fill="#efcf97"/>
+      <circle cx="79" cy="34" r="14.8" fill="#cc5930"/>
+      <path fill="url(#cover-blue-sky-lines)" d="M0 0h120v66H0z"/>
+      <path fill="#efd7ad" d="M-1 21h24l5 2 7 1 2 2 13 1 2 1H0zm60 19h28l4-4 11-1 3-4h17v10H58zM4 32h14l4-1 18 1 4 2H0z"/>
+      <path d="M33 16q4-1 6 3 3-5 8-5-6 2-8 7-2-4-6-5m9 7q4 0 5 2 2-4 6-3-4 1-6 5-1-3-5-4" fill="#1c3739"/>
+      <path fill="#708b83" d="m0 50 16-10 10 6 12-6 9 5 8-1 22 11 10-5 4 1 12-11 9-1 12-5v55H0"/>
+      <path fill="#2a5457" d="M0 37 12 34 24 43 30 41 44 49 50 49 79 62 90 57 98 55 112 45 120 47V96H0Z"/>
+      <path fill="url(#cover-blue-ink)" d="M0 37 12 34 24 43 30 41 44 49 50 49 79 62 90 57 98 55 112 45 120 47V96H0Z"/>
+      <path fill="#efcf9e" d="m0 38 12-4 12 9-10-5 4 5-7-5-4 3 1-3zm24 5 6-2 14 8-14-5-3 1zm74 12 14-10 8 2-9 2 1-2z"/>
+      <path d="M0 65h120v55H0Z" fill="#83aaa0"/>
+      <path d="M0 65h120M11 71h97M2 75h86M0 82h120M0 88h84M0 94h120M40 98h80" stroke="#214451" stroke-width=".85"/>
+      <path d="M69 66h22m-18 2h15m-21 2h19m-14 2h34m-31 3h8m-19 1h15m2 2h7m-17 2h18m-24 3h31m-28 4h15m-9 4h10" stroke="#ffe0a6" stroke-width="1.36"/>
+      <path d="M0 46l18 6 6 6 10 2 9 5 5 2-14-1-4 2-30-1zm123 0-20 13-11 2-5 4 35-1zM0 72c36 0 41 8 72 21l38 14v20H0zm122-4-18 8-5 5-8 7 28 2z" fill="#0e323d"/>
+      <path d="M0 76c38 0 45 9 76 22l34 14v20H0z" fill="url(#cover-blue-ink)"/>
+      <path d="M0 87Q54 94 62 104l44-16 14-4v36H0" fill="#0c2831"/>
+      <path d="M80 84l13-3-5 4-7 0zM87 69v11h-6z" fill="#fff0cc"/>
+    </symbol>
+    <symbol id="cover-night" viewBox="0 0 120 120">
+      <path d="M0 23h48m-21 5h55m-44 5h82M0 52h36m56-7h28" stroke="#d6bb9f" stroke-opacity=".25"/>
+      <path fill="#eadabb" d="M78 22l2 8 8 2-8 2-2 8-2-8-8-2 8-2z"/>
+      <path d="M23 26h.1M46 37h.1M100 24h.1M61 17h.1M31 51h.1M95 49h.1" stroke="#e3cab1" stroke-width="2" stroke-linecap="round"/>
+      <path fill="#746b7a" d="M0 78l17-8 16 4 20-15 12 8 10 1 22-12 18 15 5-2v51H0z"/>
+      <path fill="#2c3f4b" d="M0 89l22-10 19 7 14-6 22 10 23-13 20 1v42H0z"/>
+      <path fill="#202e3c" d="M0 91l16-1 22 9 22 2 22 9 38-7v17H0z"/>
+      <path d="M0 105h35m25 7h43M86 94h34" stroke="#9d8893" stroke-opacity=".55"/>
+    </symbol>
+    <symbol id="cover-sea" viewBox="0 0 120 120">
+      <path fill="#3d6d71" d="M0 60c26 4 32 5 55 0s35-7 65-1v61H0z"/>
+      <path fill="#aec0a9" d="M0 82c20 8 31 7 48-2 16-9 26-33 59-27-15 4-11 10-2 12-26 6-31 28-60 35-17 4-32 2-45-5z"/>
+      <path fill="#1b4c57" d="M0 98c16 7 32 6 52-1 26-9 31-25 53-32-19 11-18 30-34 40-18 11-45 11-71 6z"/>
+      <path d="M0 49h32m8 4h48m23 26h9m-8 6h8M10 73h37m-24-3h30m-40 33c31 5 54-9 63-23m-30 37c29-2 36-13 42-23" stroke="#e9d5ae" stroke-opacity=".7" fill="none"/>
+    </symbol>
+    <symbol id="cover-sunset" viewBox="0 0 120 120">
+      <circle cx="81" cy="35" r="17" fill="#e6a774"/>
+      <path d="M55 34h65m-94 6h86m-49 7h57M0 25h45m-26 6h30" stroke="#f5d6a6" stroke-opacity=".48" />
+      <path fill="#8e7775" d="M0 60l16 2 16-8 12 8 15-4 24 11 15-13 22-3v67H0z"/>
+      <path fill="#574b54" d="M0 76l22 4 10-5 19 4 12-3 22 3 18-12 17 1v52H0z"/>
+      <path fill="#30313b" d="M0 83l26 5 14 8 11-1 18 8 28-19 23-5v41H0z"/>
+      <path d="m21 89 32 8m36 3 31-14m-14 18 14-6" stroke="#c18f78" stroke-opacity=".6"/>
+    </symbol>
+    <symbol id="cover-forest" viewBox="0 0 120 120">
+      <circle cx="84" cy="29" r="11" fill="#d6c596"/>
+      <path d="M0 28h44m-16 5h35m34 15h23m-115 2h34" stroke="#e7d5ab" stroke-opacity=".5"/>
+      <path fill="#788c76" d="M0 82l14-28 9 20 18-35 18 39 17-26 16 22 13-29 15 28v47H0z"/>
+      <path fill="#415e50" d="M0 89l11-16 10 13 16-31 15 35 6-3 13-22 15 22 16-28 18 30v31H0z"/>
+      <path fill="#233e36" d="M0 101l11-15 10 17 9-5 12-27 16 32 16-21 13 20 21-16 12 17v17H0z"/>
+      <path d="M6 111h43m12 4h31m-65-9h27m44 3h22" stroke="#a4a889" stroke-opacity=".66"/>
+    </symbol>
+    <symbol id="cover-dawn" viewBox="0 0 120 120">
+      <path fill="#e4bf88" d="M55 67a21 21 0 1 1 41 0z"/>
+      <path fill="#839c94" d="M0 59l27-10 23 17 16 7 35-10 19-10v67H0z"/>
+      <path fill="#537272" d="M0 69l25-6 30 8 13 15 29-7 23-12v53H0z"/>
+      <path fill="#324e56" d="M0 88l19-5 30 13 20 3 15-7 36-10v38H0z"/>
+      <path d="M0 32h49m-23 5h42m16-14h36M9 93l29 7m54 4 28-9m-49 16 16-5" stroke="#f0d9a6" stroke-opacity=".63"/>
+    </symbol>
+    <symbol id="cover-bloom" viewBox="0 0 120 120">
+      <path d="M37 120c12-37 34-52 34-76M44 101L27 68m25 18 42-18" stroke="#314e41" stroke-width="3" fill="none"/>
+      <path fill="#526c51" d="M39 92C21 92 10 74 13 63c15 1 25 11 26 29m20-11c5-14 22-19 37-16-5 13-22 19-37 16m-17 27c-10-10-22-12-33-6 5 11 17 14 33 6"/>
+      <path fill="#874b48" d="M71 61c-19 3-27-11-20-22-2-12 10-18 21-13 10-6 24-1 24 10 11 9 0 27-13 25-4 8-12 5-12 0"/>
+      <path d="M70 33c-11-5-20 11-8 18 11 6 23-8 14-12-6-4-13 2-10 7m12 12c10-3 17-12 13-20" fill="none" stroke="#e1ae90" stroke-width="1.5"/>
+      <path d="m15 68 21 21M64 78l24-9M22 103l17 4" stroke="#d0c093" stroke-opacity=".8"/>
+    </symbol>
+    <symbol id="cover-river" viewBox="0 0 120 120">
+      <path fill="#8b9584" d="M0 69l22-12 25 8 15-11 27 12 31-10v64H0z"/>
+      <path fill="#b3b3a0" d="M0 76h120v44H0z"/>
+      <path fill="#3e5550" d="M0 62l11-7 9 5 6-2 7 7h-4v13H11V65H0zm37 11h49v5H37zm13 7h4v10h-4zm23 0h4v10h-4zm27-4 9-15 11-1v60H0v-7l90-18z"/>
+      <path d="M30 92h24m5 4h22M6 84h30m17 20H19m61-59h40M0 40h46" stroke="#f1dcbc" stroke-opacity=".78"/>
+      <path fill="#754f42" d="M50 105h24l-5 4H54z"/>
+    </symbol>
+    <symbol id="cover-letter" viewBox="0 0 120 120">
+      <path d="M0 19h120M0 24h120m0 72H0m0 5h120" stroke="#ebc69d" stroke-opacity=".55"/>
+      <g transform="rotate(-13 60 60)">
+        <rect x="26" y="39" width="68" height="45" rx="1.5" fill="#dcc7a4"/>
+        <path d="m27 82 25-24h16l25 24" fill="#d2b38d" stroke="#a67b63"/>
+        <path d="m26 40 33 25 35-25" fill="#ead8b5" stroke="#a67b63"/>
+        <circle cx="60" cy="66" r="7" fill="#974e41"/>
+        <path d="M58 66h4m-2-2v4" stroke="#e4a57c"/>
+      </g>
+    </symbol>
+    <symbol id="cover-dunes" viewBox="0 0 120 120">
+      <circle cx="87" cy="32" r="14" fill="#d49b63"/>
+      <path fill="#b38b66" d="M0 55q34 5 70 19 21-8 50-12v58H0z"/>
+      <path fill="#8e644f" d="M0 73q30 12 48 11 27 0 72-17v53H0z"/>
+      <path fill="#57453e" d="M0 100q35-17 61-9t59 2v27H0z"/>
+      <path d="M0 79q26 12 42 12m-16 13q25-8 47-2t47 1M0 29h44m-19 7h32" stroke="#e1be96" stroke-opacity=".65" fill="none"/>
+    </symbol>
+    <symbol id="cover-neutral" viewBox="0 0 120 120">
+      <circle cx="60" cy="60" r="50" fill="none" stroke="#b7a385" stroke-opacity=".5"/>
+      <path d="M12 60h96M60 12v96M27 27l66 66m0-66L27 93" stroke="#af9a7b" stroke-opacity=".3"/>
+      <path fill="#846d51" d="M60 20c4 26 14 36 40 40-26 4-36 14-40 40-4-26-14-36-40-40 26-4 36-14 40-40z"/>
+      <path fill="#d4ba93" d="M60 35c3 16 9 22 25 25-16 3-22 9-25 25-3-16-9-22-25-25 16-3 22-9 25-25z"/>
+    </symbol>
   </svg>
-  <div class="ambient" aria-hidden="true">
-    <div class="wash"><i class="bloom"></i><i class="bloom"></i><i class="bloom"></i></div>
-  </div>
-  <svg class="silk" aria-hidden="true" focusable="false" viewBox="0 0 1460 630" preserveAspectRatio="none" fill="none"><defs>
-  <linearGradient id="frost" x2=".13" y2="1"><stop stop-color="white" stop-opacity=".89"/><stop offset=".055" stop-color="#dfeeff" stop-opacity=".13"/><stop offset=".27" stop-color="#c9efff" stop-opacity=".12"/><stop offset=".52" stop-color="#fff" stop-opacity=".46"/><stop offset=".89" stop-color="#f9fffa" stop-opacity=".36"/><stop offset="1" stop-color="white" stop-opacity=".89"/></linearGradient>
-  <linearGradient id="light"><stop stop-color="#fff" stop-opacity=".09"/><stop offset=".19" stop-color="white"/><stop offset=".36" stop-color="#fff" stop-opacity=".12"/><stop offset=".72" stop-color="#fff5ff" stop-opacity=".11"/><stop offset=".855" stop-color="white"/><stop offset="1" stop-color="#fff" stop-opacity=".23"/></linearGradient>
-  <linearGradient id="tint" x1=".09" y1=".1" x2=".8" y2=".45"><stop stop-color="#95bff5"/><stop offset=".3" stop-color="#bfb5ff"/><stop offset=".58" stop-color="#b8f8ff" stop-opacity=".3"/><stop offset=".78" stop-color="#fff0dd"/><stop offset="1" stop-color="#b0a2ff"/></linearGradient>
-  <filter id="glow" x="-30%" y="-30%" width="160%" height="180%"><feGaussianBlur stdDeviation="21"/></filter>
-  <filter id="g2"><feGaussianBlur stdDeviation="4"/></filter>
-  <path id="quartz" d="M-60 245C315 201 428 503 794 366S1273 64 1570 208L1590 321C1190 92 1124 419 711 424S300 160-50 252Z"/>
-  <path id="foam" d="M-55 400C220 468 478 148 795 322S1218 433 1558 286L1534 412C1173 566 1142 452 793 337S327 473-55 400Z"/>
-  </defs>
-  <use href="#quartz" fill="url(#tint)" filter="url(#glow)" opacity=".53"/>
-  <use href="#foam" fill="url(#tint)" filter="url(#glow)" opacity=".35"/>
-  <use href="#quartz" fill="url(#frost)" stroke="url(#light)" stroke-width="2" opacity=".8"/>
-  <use href="#foam" fill="url(#frost)" stroke="url(#light)" stroke-width="1.5" opacity=".86"/>
-  <path d="M-30 516C340 617 362 108 798 304S1296 351 1550 278" stroke="url(#light)" stroke-width="12" filter="url(#g2)" opacity=".5"/>
-  <path d="M-30 516C340 617 362 108 798 304S1296 351 1550 278" stroke="url(#light)" stroke-width="1.5" opacity=".85"/>
-  </svg>
+  <div class="ambient" aria-hidden="true"></div>
   <div class="ui">
     <header id="account" class="topbar" hidden>
       <div class="word"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-brand"/></svg><span>Melo Vault</span></div>
@@ -71,14 +152,28 @@
     <main class="space">
       <section id="player" class="player" aria-label="播放器" data-playing="false" data-queued="false" data-ready="false" data-local="false">
         <div id="cover" class="orbit" aria-hidden="true">
-          <div class="holo"></div>
-          <div class="etch"></div>
-          <div class="hub">
-            <div class="label"></div>
-            <div id="disc-art" class="art" data-art="0"></div>
-            <div class="hole"></div>
+          <div class="disc-rotor">
+            <div class="etch"></div>
+            <div class="hub">
+              <div class="label"></div>
+              <div id="disc-art" class="art">
+                <svg viewBox="0 0 120 120" focusable="false"><use href="#cover-neutral"/></svg>
+              </div>
+            </div>
           </div>
-          <div class="shine"></div>
+          <div class="holo"></div>
+          <div class="hole"></div>
+          <svg class="disc-engraving" viewBox="0 0 360 360" focusable="false">
+            <defs>
+              <path id="disc-title-arc" d="M113 180 A67 67 0 0 1 247 180"/>
+              <path id="disc-artist-arc" d="M104 180 A76 76 0 0 0 256 180"/>
+            </defs>
+            <circle class="disc-hairline" cx="180" cy="180" r="81"/>
+            <circle cx="108" cy="180" r="2"/>
+            <circle cx="252" cy="180" r="2"/>
+            <text><textPath id="disc-title" href="#disc-title-arc" startOffset="50%"></textPath></text>
+            <text><textPath id="disc-artist" href="#disc-artist-arc" startOffset="50%"></textPath></text>
+          </svg>
         </div>
         <div id="playback" class="desk" hidden>
           <div class="track">
@@ -163,8 +258,9 @@
               <button id="save-toggle" type="button" class="quiet" aria-expanded="false" aria-controls="save-form">保存</button>
             </div>
             <form id="save-form" class="glass" hidden>
-              <input id="mix-name" name="name" aria-label="新歌单名称" placeholder="新歌单名称" maxlength="120" required>
-              <button id="save-mix" type="submit" class="quiet">保存歌单</button>
+              <input id="mix-name" name="name" aria-label="新歌单名称" aria-describedby="save-hint" placeholder="新歌单名称" maxlength="120" required>
+              <button id="save-mix" type="submit" class="quiet">保存选歌规则</button>
+              <p id="save-hint" class="muted">每次打开歌单，都会按规则重新选歌。</p>
             </form>
             <p id="save-status" class="notice" role="status" hidden></p>
           </div>
@@ -174,7 +270,7 @@
         </div>
         <div id="saved-view" class="pane" hidden>
           <div id="saved-empty" class="empty muted" hidden>
-            <p>还没有歌单。先选几首歌，再点「保存」。</p>
+            <p>还没有歌单。用一句话选歌，再保存选歌规则。</p>
             <button id="saved-home" type="button" class="quiet">返回曲库</button>
           </div>
           <ol id="saved-list"></ol>

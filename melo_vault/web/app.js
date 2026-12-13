@@ -133,6 +133,7 @@ function setScreen(screen) {
   const ready = screen === "ready";
   if (!ready && document.body.dataset.screen === "ready") {
     for (const node of animations.keys()) finishAnimation(node);
+    renderDiscLabel(null);
   }
   document.body.dataset.screen = screen;
   byId("account").hidden = !ready;
@@ -335,6 +336,9 @@ function secondsText(seconds) {
 }
 
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+byId("player").dataset.localMac = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)
+  && /Macintosh/.test(navigator.userAgent) && !/iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent)
+  && navigator.maxTouchPoints === 0;
 const animations = new Map();
 
 function finishAnimation(node) {
@@ -759,15 +763,84 @@ function renderResultControls() {
   }
 }
 
-function artwork(key) {
-  let hue = 0;
-  for (const char of key) hue = (hue * 17 + char.codePointAt(0)) >>> 0;
-  return hue % 8;
+const artThemes = [
+  ["sunset", /晚霞|日落|夕阳|夕陽|黄昏|落日|余晖|\b(?:sunsets?|dusk|sundown|twilight)\b/iu],
+  ["night", /夜|星|月亮|月光|明月|新月|弯月|\b(?:nights?|midnight|starlight|stars?|starry|moons?|moonlight)\b/iu],
+  ["sea", /海|潮汐|浪花|\b(?:sea|seas|ocean|oceans|waves?|tide|tides|shore)\b/iu],
+  ["forest", /森林|树林|樹林|松林|竹林|山林|\b(?:forests?|woods|woodland|pines?|trees?)\b/iu],
+  ["dawn", /日出|清晨|晨曦|黎明|破晓|\b(?:dawn|sunrise|morning|daybreak)\b/iu],
+  ["blue", /蓝天|藍天|蔚蓝|蔚藍|湖畔|湖光|\b(?:blue|azure|lakes?|lakeside)\b/iu],
+  ["river", /江南|河流|江水|河畔|\b(?:rivers?|canals?)\b/iu],
+  ["letter", /情书|情書|\bletters?\b/iu],
+  ["bloom", /花开|花開|樱花|櫻花|玫瑰|恋人|戀人|\b(?:flowers?|blossoms?|roses?|bloom|love)\b/iu],
+  ["dunes", /沙漠|沙丘|大漠|\b(?:dunes?|deserts?)\b/iu],
+];
+const fallbackArt = ["dawn", "bloom", "river", "letter", "dunes", "forest"];
+const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+
+function labelSeed(item) {
+  return JSON.stringify([item.title, item.artists, item.album]);
+}
+
+function discLabel(item, seed) {
+  let hash = 2166136261;
+  for (const char of seed) hash = Math.imul(hash ^ char.codePointAt(0), 16777619);
+  hash >>>= 0;
+  const title = item.title.normalize("NFKC").trim();
+  const theme = artThemes.find(([, pattern]) => pattern.test(title))?.[0] || fallbackArt[hash % fallbackArt.length];
+  return {
+    title: item.title, artists: item.artists.join("、"), theme,
+    x: 45 + (hash >>> 16) % 28, y: 22 + (hash >>> 24) % 20,
+  };
+}
+
+function paintArt(art, label) {
+  if (!label) {
+    delete art.dataset.art;
+    art.style.removeProperty("--art-x");
+    art.style.removeProperty("--art-y");
+    art.querySelector("use").setAttribute("href", "#cover-neutral");
+    return;
+  }
+
+  art.dataset.art = label.theme;
+  art.style.setProperty("--art-x", label.x + "%");
+  art.style.setProperty("--art-y", label.y + "%");
+  const namespace = "http://www.w3.org/2000/svg";
+  let use = art.querySelector("use");
+  if (!use) {
+    const svg = document.createElementNS(namespace, "svg");
+    svg.setAttribute("viewBox", "0 0 120 120");
+    svg.setAttribute("focusable", "false");
+    use = document.createElementNS(namespace, "use");
+    svg.append(use);
+    art.append(svg);
+  }
+  use.setAttribute("href", "#cover-" + label.theme);
+}
+
+function engrave(path, value) {
+  const arc = byId(path.getAttribute("href").slice(1));
+  const maxLength = arc.getTotalLength() * .9;
+  const parts = [];
+  for (const part of graphemes ? graphemes.segment(value.trim()) : value.trim()) {
+    parts.push(part.segment ?? part);
+    if (parts.length === 33) break;
+  }
+  let truncated = parts.length > 32;
+  if (truncated) parts.pop();
+  while (parts.length) {
+    path.textContent = parts.join("") + (truncated ? "…" : "");
+    if (path.getComputedTextLength() <= maxLength) return;
+    parts.pop();
+    truncated = true;
+  }
+  path.textContent = "";
 }
 
 function songContent(song, item) {
   const art = element("span", "art");
-  art.dataset.art = artwork(recordingId(item));
+  paintArt(art, discLabel(item, labelSeed(item)));
   art.setAttribute("aria-hidden", "true");
   const copy = element("span", "track-copy");
   const title = element("span", "track-title", item.title);
@@ -1229,7 +1302,38 @@ function displayTrack() {
   return track() || previewTrack();
 }
 
-let displayKey;
+let renderedLabel = null;
+
+function renderDiscLabel(item) {
+  const seed = item ? labelSeed(item) : null;
+  if (seed === renderedLabel) return false;
+  const previous = renderedLabel;
+  renderedLabel = seed;
+  const art = byId("disc-art");
+  const title = byId("disc-title");
+  const artist = byId("disc-artist");
+  byId("cover").dataset.labeled = Boolean(item);
+  if (!item) {
+    finishAnimation(art);
+    paintArt(art, null);
+    title.textContent = "";
+    artist.textContent = "";
+    return false;
+  }
+  const label = discLabel(item, seed);
+  paintArt(art, label);
+  engrave(title, label.title);
+  engrave(artist, label.artists);
+  if (previous) animateElement(art, [{ opacity: .45 }, { opacity: 1 }], 220);
+  return Boolean(previous);
+}
+
+function renderDiscSpin() {
+  const spinning = String(isPlaying() && media?.phase === "active" && media.key === track()?.key
+    && media.flowing && !audio.seeking && !audio.error);
+  const player = byId("player");
+  if (player.dataset.spinning !== spinning) player.dataset.spinning = spinning;
+}
 
 function renderPlayer() {
   const item = track();
@@ -1245,6 +1349,7 @@ function renderPlayer() {
   player.dataset.local = local;
   player.dataset.playing = playing;
   player.dataset.pending = busy;
+  renderDiscSpin();
 
   const title = byId("now-title");
   const artists = byId("now-artists");
@@ -1254,17 +1359,10 @@ function renderPlayer() {
   title.title = name;
   artists.title = artistNames;
   notice("now-artists", artistNames);
-  const key = recordingId(display);
-  if (key !== displayKey) {
-    const art = byId("disc-art");
-    art.dataset.art = artwork(key || "");
-    if (signedIn && key && displayKey) {
-      animateElement(art, [{ opacity: .45 }, { opacity: 1 }], 220);
-      animateElement(title.parentElement, [
-        { opacity: .35, transform: "translateY(4px)" }, { opacity: 1, transform: "none" },
-      ], 190);
-    }
-    displayKey = key;
+  if (renderDiscLabel(signedIn ? display : null)) {
+    animateElement(title.parentElement, [
+      { opacity: .35, transform: "translateY(4px)" }, { opacity: 1, transform: "none" },
+    ], 190);
   }
   const status = busy ? "正在切换…" : (local ? playing : state.playing) ? "正在播放" : "已暂停";
   notice("now-status", item ? status : display ? "可播放" : "");
@@ -1332,6 +1430,7 @@ function stopLocal(unload = false) {
   media = null;
   audio.pause();
   audio.muted = false;
+  renderDiscSpin();
   if (unload && audio.hasAttribute("src")) {
     audio.removeAttribute("src");
     audio.load();
@@ -1348,7 +1447,7 @@ function useSnapshot(snapshot, source) {
   if (source === "poll" && !changedOwner && owns()) return true;
   if (snapshot.items.length !== state.items.length || snapshot.items.some((item, index) => {
     const previous = state.items[index];
-    return item.key !== previous.key || item.title !== previous.title || item.artists.join("、") !== previous.artists.join("、");
+    return item.key !== previous.key || labelSeed(item) !== labelSeed(previous);
   })) {
     queueVersion++;
   }
@@ -1466,11 +1565,11 @@ function startPlayback(item) {
   media?.cancel();
   audio.muted = true;
   const source = "/api/audio?" + new URLSearchParams({ key: item.key, nav_id: item.nav_id });
-  if (audio.getAttribute("src") !== source || audio.error) {
-    audio.src = source;
-  }
+  const sameSource = audio.getAttribute("src") === source && !audio.error;
+  const flowing = sameSource && !audio.paused && !audio.ended && !!media?.flowing;
+  if (!sameSource) audio.src = source;
   let cancel = () => {};
-  const token = { key: item.key, cancel: () => cancel(), phase: "arming", failed: false };
+  const token = { key: item.key, cancel: () => cancel(), phase: "arming", failed: false, flowing };
   media = token;
   // Keep the track muted until the seek finishes.
   token.started = new Promise((resolve) => {
@@ -1628,6 +1727,7 @@ function playProposal(proposedIndex, items = proposal.items) {
   }
   remotePlay("load", {
     keys: order.map((candidate) => candidate.key), index: start, position_ms: 0,
+    ...(state.shuffle ? { source_order: playable.map((candidate) => candidate.key) } : {}),
     playing: false, repeat: state.repeat, shuffle: state.shuffle,
   });
 }
@@ -1696,14 +1796,10 @@ byId("repeat").addEventListener("click", () => {
 byId("shuffle").addEventListener("click", async () => {
   if (!owns() || pending) return;
   const shuffle = !state.shuffle;
-  if (!shuffle || state.index >= state.items.length - 2) {
-    state = { ...state, shuffle };
-    renderPlayer();
-    report();
-    return;
-  }
   const afterCurrent = state.index + 1;
-  const order = [...state.items.slice(0, afterCurrent), ...shuffled(state.items.slice(afterCurrent))];
+  const order = shuffle
+    ? [...state.items.slice(0, afterCurrent), ...shuffled(state.items.slice(afterCurrent))]
+    : state.items;
   const { epoch, index } = state;
   const alreadyEnded = audio.ended;
   const task = {};
@@ -1747,13 +1843,22 @@ byId("seek").addEventListener("blur", () => {
 
 audio.addEventListener("timeupdate", () => { if (signedIn && !pending) renderTimeline(); });
 audio.addEventListener("durationchange", () => { if (signedIn && !pending) renderTimeline(); });
+audio.addEventListener("waiting", () => {
+  if (media) media.flowing = false;
+  renderDiscSpin();
+});
+for (const event of ["seeking", "seeked", "volumechange"]) audio.addEventListener(event, renderDiscSpin);
 audio.addEventListener("playing", () => {
+  if (media) media.flowing = true;
+  renderDiscSpin();
   if (!pending && owns() && media?.phase === "active" && isPlaying()) {
     renderPlayer();
     report();
   }
 });
 audio.addEventListener("pause", () => {
+  if (media && audio.paused) media.flowing = false;
+  renderDiscSpin();
   if (!pending && owns() && media?.phase === "active" && !audio.ended && !pageHidden) {
     renderPlayer();
     report();
@@ -1788,8 +1893,12 @@ async function finishTrack() {
   if (state.repeat === "one") localPlay(state.index);
   else if (state.index < state.items.length - 1 || state.repeat === "all") move(state.index + 1);
 }
-audio.addEventListener("ended", finishTrack);
+audio.addEventListener("ended", () => {
+  renderDiscSpin();
+  finishTrack();
+});
 audio.addEventListener("error", () => {
+  renderDiscSpin();
   if (!media || !audio.error) return;
   media.failed = true;
   if (!pending && owns()) {
@@ -1813,6 +1922,7 @@ window.addEventListener("pagehide", () => {
   reportPending = null;
   saveOnExit();
   audio.pause();
+  renderDiscSpin();
 });
 window.addEventListener("pageshow", () => {
   if (!pageHidden) return;

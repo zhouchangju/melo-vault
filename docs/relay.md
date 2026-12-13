@@ -41,10 +41,10 @@ JellyBox 负责日常播放和离线。这个页面只在同一个用户的浏�
 ```
 
 - 每个浏览器页面进入已登录状态时用 crypto.getRandomValues 生成新的 device 标识，支持非 HTTPS 的私网浏览器。重新登录后可通过 claim 接回原队列。`owner` 记录当前控制者的 device。label 是易读设备名。epoch 是递增的所有权版本。index 从 0 起，区分重复歌曲。
-- 每次 POST /api/transport 必传 action、device、label、epoch。操作 load 另传 keys 数组、index、position_ms、playing、repeat 和 shuffle。服务端校验每首都可以播放，拒绝空单及越界索引，替换当前队列，授予发起方控制权并增加 epoch。keys 是实际播放顺序，包括已随机排列的顺序。
+- 每次 POST /api/transport 必传 action、device、label、epoch。操作 load 另传 keys 数组、index、position_ms、playing、repeat 和 shuffle。服务端校验每首都可以播放，拒绝空单及越界索引，替换当前队列，授予发起方控制权并增加 epoch。keys 是实际播放顺序。随机模式下加载新队列时，伴听页还会传入打乱前的 source_order。两个数组的曲目及各自出现次数必须一致。
 - claim 取得现有队列和进度，服务端增加 epoch 并将 playing 设置为 true。发起端在音频可用后定位至返回的位置，暂停旧页面。旧页面最多每两秒检查一次状态，若发现所有权或 epoch 变化，立即暂停并停止发出更新。旧请求无法夺回控制权。音频播放失败时通知服务端暂停，给出手动继续入口。浏览器或系统冻结、网络分区时不承诺瞬时暂停。
 - update 只有当前 owner 与 epoch 一致才接受，另传 index、position_ms、playing、repeat、shuffle、seq。seq 在一次持有期内严格递增，从 1 开始，拒绝乱序覆盖。repeat 允许 off、one、all。暂停、跳转、切歌及 pagehide 及时保存。活跃播放定时更新进度。连接中断时，页面保留最新待提交的进度，重连核对 owner 和 epoch 后补交。播放转移、加载新队列或退出登录时丢弃旧进度。页面崩溃后恢复最近一次确认的位置。
-- reorder 与 update 共用 owner、epoch 和 seq 校验，另传 keys、index、shuffle。当前索引及之前的曲目必须保持原顺序，后续曲目只允许换序，并保留重复曲目的次数。服务端沿用当前录音的上报记录。
+- reorder 与 update 共用 owner、epoch 和 seq 校验，另传 keys、index、shuffle。当前索引及之前的曲目必须保持原顺序，后续曲目只允许换序，并保留重复曲目的次数。开启随机时服务端记住原顺序。关闭时伴听页传回当前队列，服务端按原顺序排列剩余曲目，接力后也可恢复。旧队列没有原顺序记录时沿用现有顺序。重排不会重启当前录音或重置播放进度。
 - 关联 QQ 后，曲库只展示合并后的条目。原有 `nav:` 键仍指向同一 Navidrome 录音。队列保存录音的 nav_id，接力、播放更新和浏览器音频请求都会校验它。经 `nav_id_history` 确认同一录音换 ID 后，旧 ID 可继续请求音频，队列在下一次修改时更新 ID，并沿用当前播放记录。旧 ID 被其他录音复用或 QQ 键解绑、改绑时，原队列条目不可继续播放。
 - 服务端先保存接力状态，再把播放、暂停和停止事件上报给 Navidrome。上报失败时，接口仍返回已保存的状态，并附带 `reporting_warning`。页面显示提示，播放可以继续。切换设备时沿用同一次播放记录。浏览器会话独立于 JellyBox 等应用的队列。
 - 自然结束时先对原索引发送一次 `update`，其中 `ended=true`、`playing=false`，再切歌或重复播放。服务端向 Navidrome 报告本次播放已经停止。手动暂停不带结束标记。

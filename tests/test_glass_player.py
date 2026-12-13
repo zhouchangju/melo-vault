@@ -28,18 +28,162 @@ class GlassPlayerTest(BrowserFixture):
         self.enterContext(patch.object(navidrome.Client, "from_home", return_value=client))
         with closing(db.connect(self.home)) as conn:
             catalog.sync_tracks(conn, client.server_key, [
+                {"id": "0", "title": "夜空中最亮的星", "artist": "逃跑计划", "duration": 90},
+                {"id": "1", "title": "Ocean waves 海上 👩🏽‍🚀 " + "潮汐" * 30,
+                 "artist": "MIX 与 海岸", "album": "水面", "duration": 90},
+            ] + [
                 {"id": str(index), "title": "午后" + str(index) + "很长的歌名" * 8,
                  "artist": "漫长而温柔的夏夜" * 7, "album": "合辑", "duration": 90}
-                for index in range(100)
+                for index in range(2, 100)
             ])
             mixes.save(conn, "通勤", {"limit": 3})
         self.start_browser()
+
+    def test_record_follows_local_audio_and_engraves_the_displayed_track(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, "Desktop Chrome", tracks=100)
+        page.emulate_media(reduced_motion="no-preference")
+        rotor = page.locator(".disc-rotor")
+        engraving = page.locator("#disc-title")
+        art = page.locator("#disc-art")
+        star = page.locator("#results .song").filter(has_text="夜空中最亮的星")
+        wave = page.locator("#results .song").filter(has_text="Ocean waves")
+        transform = "node => getComputedStyle(node).transform"
+        settled_transform = """node => new Promise(resolve => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve(getComputedStyle(node).transform)));
+        })"""
+        rotation_time = "node => node.getAnimations()[0].currentTime"
+        background = "node => getComputedStyle(node).backgroundImage"
+
+        expect(rotor).to_have_css("animation-play-state", "paused")
+        star.click()
+        self.playing(page)
+        expect(engraving).to_have_text("夜空中最亮的星")
+        expect(page.locator("#disc-artist")).to_have_text("逃跑计划")
+        expect(rotor).to_have_css("animation-play-state", "running")
+        expect(rotor).to_have_css("animation-duration", "18s")
+        stationary = ".disc-engraving, .hole, .holo"
+        fixed_positions = page.locator(stationary).evaluate_all(
+            "nodes => nodes.map(node => node.getBoundingClientRect().toJSON())"
+        )
+        start = rotor.evaluate(transform)
+        wait_for(page, f"getComputedStyle(document.querySelector('.disc-rotor')).transform !== {json.dumps(start)}")
+        self.assertEqual(fixed_positions, page.locator(stationary).evaluate_all(
+            "nodes => nodes.map(node => node.getBoundingClientRect().toJSON())"
+        ))
+        self.assertEqual(art.evaluate(background), star.locator(".art").evaluate(background))
+
+        page.click("#play")
+        expect(rotor).to_have_css("animation-play-state", "paused")
+        paused_at = rotor.evaluate(settled_transform)
+        paused_time = rotor.evaluate(rotation_time)
+        page.click("#queue-panel")
+        self.assertEqual(rotor.evaluate(transform), paused_at)
+        expect(engraving).to_have_text("夜空中最亮的星")
+        page.click("#play")
+        self.playing(page)
+        expect(rotor).to_have_css("animation-play-state", "running")
+        wait_for(page, f"getComputedStyle(document.querySelector('.disc-rotor')).transform !== {json.dumps(paused_at)}")
+        self.assertGreater(rotor.evaluate(rotation_time), paused_time)
+
+        page.click("#catalog")
+        first_art = art.evaluate(background)
+        held_audio = []
+        page.route("**/api/audio?**", lambda route: held_audio.append(route))
+        with page.expect_request("**/api/audio?**"):
+            wave.click()
+        expect(rotor).to_have_css("animation-play-state", "paused")
+        held_audio.pop().continue_()
+        self.playing(page)
+        self.assertTrue(engraving.text_content().startswith("Ocean waves 海上 👩🏽‍🚀"))
+        self.assertTrue(engraving.text_content().endswith("…"))
+        expect(page.locator("#disc-artist")).to_have_text("MIX 与 海岸")
+        self.assertEqual(art.evaluate(background), wave.locator(".art").evaluate(background))
+        self.assertNotEqual(art.evaluate(background), first_art)
+
+        page.emulate_media(reduced_motion="reduce")
+        expect(rotor).to_have_css("animation-play-state", "paused")
+        reduced_at = rotor.evaluate(settled_transform)
+        self.assertFalse(page.locator("#audio").evaluate("audio => audio.paused"))
+        self.assertEqual(rotor.evaluate(transform), reduced_at)
+        page.emulate_media(reduced_motion="no-preference")
+        expect(rotor).to_have_css("animation-play-state", "running")
+        page.set_viewport_size({"width": 390, "height": 844})
+        expect(engraving).to_have_css("visibility", "hidden")
+        page.click("#device-trigger")
+        page.click("#logout")
+        expect(page.locator("#password")).to_be_visible()
+        expect(engraving).to_have_text("")
+        expect(art.locator("use")).to_have_attribute("href", "#cover-neutral")
+        expect(rotor).to_have_css("animation-name", "none")
+        self.assertFalse(self.errors)
+
+    def test_hiding_in_the_blue_uses_one_illustration_in_both_themes(self):
+        from playwright.sync_api import expect
+
+        with closing(db.connect(self.home)) as conn:
+            conn.execute("UPDATE nav_track SET title = ? WHERE nav_id = ?", ("Hiding In The Blue", "2"))
+        page = self.page(self.chromium, "Desktop Chrome", tracks=100)
+        disc_art = page.locator("#disc-art")
+        row = page.locator("#results .song").filter(has_text="Hiding In The Blue")
+        row.click()
+        self.playing(page)
+        expect(disc_art.locator("use")).to_have_attribute("href", "#cover-blue")
+        expect(row.locator(".art use")).to_have_attribute("href", "#cover-blue")
+        expect(page.locator("#disc-title")).to_have_text("Hiding In The Blue")
+        for scheme, paper in (("light", "rgb(250, 237, 209)"), ("dark", "rgb(151, 62, 46)")):
+            with self.subTest(scheme=scheme):
+                page.emulate_media(color_scheme=scheme)
+                self.assertIn(paper, page.locator(".hub").evaluate("node => getComputedStyle(node).backgroundImage"))
+                expect(disc_art).to_have_css("filter", "none")
+        self.assertFalse(self.errors)
+
+    def test_local_mac_reduces_motion_except_for_the_playing_disc(self):
+        from playwright.sync_api import expect
+
+        page = self.page(self.chromium, "Desktop Safari", tracks=100)
+        page.emulate_media(reduced_motion="reduce")
+        rotor = page.locator(".disc-rotor")
+        transform = """node => new Promise(resolve => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve(getComputedStyle(node).transform)));
+        })"""
+        expect(rotor).to_have_css("animation-play-state", "paused")
+        held_audio = []
+        page.route("**/api/audio?**", lambda route: held_audio.append(route))
+        with page.expect_request("**/api/audio?**"):
+            page.click("#play-all")
+        expect(rotor).to_have_css("animation-play-state", "paused")
+        held_audio.pop().continue_()
+        self.playing(page)
+        expect(rotor).to_have_css("animation-play-state", "running")
+        self.assertNotEqual(rotor.evaluate(transform), rotor.evaluate(transform))
+        self.assertTrue(rotor.evaluate("""node => document.getAnimations().every(animation =>
+            animation.playState !== 'running' || animation.effect.target === node)"""))
+
+        page.click("#play")
+        expect(rotor).to_have_css("animation-play-state", "paused")
+        paused_at = rotor.evaluate(transform)
+        self.assertEqual(rotor.evaluate(transform), paused_at)
+        page.click("#play")
+        self.playing(page)
+        expect(rotor).to_have_css("animation-play-state", "running")
+        self.assertNotEqual(rotor.evaluate(transform), paused_at)
+
+        tablet = self.page(self.chromium, "iPad Pro 11", tracks=100)
+        tablet.emulate_media(reduced_motion="reduce")
+        tablet.click("#claim")
+        self.playing(tablet)
+        expect(tablet.locator(".disc-rotor")).to_have_css("animation-play-state", "paused")
+        expect(rotor).to_have_css("animation-play-state", "paused")
+        self.assertFalse(self.errors)
 
     def test_responsive_library_respects_reduced_motion_and_stays_playable(self):
         from playwright.sync_api import expect
 
         page = self.page(self.chromium, tracks=100)
         page.emulate_media(reduced_motion="reduce", color_scheme="dark")
+        expect(page.locator("#cover")).to_have_css("transform", "none")
         for width, height in ((320, 648), (390, 844), (844, 390), (768, 1024), (1440, 900)):
             with self.subTest(width=width, height=height):
                 page.set_viewport_size({"width": width, "height": height})
@@ -60,6 +204,36 @@ class GlassPlayerTest(BrowserFixture):
         expect(page.locator("#results .result")).to_have_count(3)
         self.assertEqual(len(page.request.get(self.url + "api/state").json()["items"]), 100)
         self.assertFalse(page.locator("#audio").evaluate("audio => audio.paused"))
+        self.assertFalse(self.errors)
+
+    def test_new_queue_loaded_in_shuffle_mode_restores_after_handoff(self):
+        page = self.page(self.chromium, tracks=100)
+        page.evaluate("""() => {
+            const random = crypto.getRandomValues.bind(crypto);
+            crypto.getRandomValues = array => array instanceof Uint32Array ? array.fill(0) : random(array);
+        }""")
+        page.click("#play-all")
+        self.playing(page)
+        page.click("#shuffle")
+        page.locator('#shuffle[aria-pressed="true"]').wait_for()
+        page.fill("#request", "来五首")
+        page.click("#generate")
+        wait_for(page, "document.querySelectorAll('#results li.result').length === 5")
+        keys = page.locator("#results [data-play-key]").evaluate_all("rows => rows.map(row => row.dataset.playKey)")
+        page.click("#play-all")
+        wait_for(page, "async () => (await (await fetch('/api/state')).json()).items.length === 5")
+        self.playing(page)
+        phone = self.page(self.chromium, "Pixel 7", tracks=100)
+        phone.click("#claim")
+        self.playing(phone)
+        before = phone.request.get(self.url + "api/state").json()
+        self.assertEqual([item["key"] for item in before["items"]], keys[1:] + keys[:1])
+        phone.click("#shuffle")
+        phone.locator('#shuffle[aria-pressed="false"]').wait_for()
+        after = phone.request.get(self.url + "api/state").json()
+        self.assertEqual([item["key"] for item in after["items"]], [keys[1], keys[0], *keys[2:]])
+        self.assertEqual(before["epoch"], after["epoch"])
+        self.assertFalse(phone.locator("#audio").evaluate("audio => audio.paused"))
         self.assertFalse(self.errors)
 
     def test_favorite_reverses_without_clearing_another_preference(self):
@@ -92,6 +266,7 @@ class GlassPlayerTest(BrowserFixture):
         from playwright.sync_api import expect
 
         page = self.page(self.chromium, tracks=100)
+        page.emulate_media(reduced_motion="no-preference")
         page.click("#play-all")
         self.playing(page)
         blocked = []
@@ -101,6 +276,19 @@ class GlassPlayerTest(BrowserFixture):
             page.click("#generate")
         wait_for(page, "() => document.body.dataset.busy === 'true'")
         self.assertEqual(len(blocked), 1)
+        wash = page.locator(".ambient")
+        motion = "node => getComputedStyle(node, '::before').animationPlayState"
+        self.assertEqual(wash.evaluate(motion), "running")
+        during_scroll = page.locator("#library-view").evaluate("""pane => new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(Error("Library did not scroll")), 2000);
+            pane.addEventListener("scroll", () => {
+                clearTimeout(timeout);
+                resolve(getComputedStyle(document.querySelector(".ambient"), "::before").animationPlayState);
+            }, { once: true });
+            pane.scrollTop = 200;
+        })""")
+        self.assertEqual(during_scroll, "paused")
+        wait_for(page, "getComputedStyle(document.querySelector('.ambient'), '::before').animationPlayState === 'running'")
         page.click("#queue-panel")
         expect(page.locator("#queue-list")).to_be_visible()
         blocked.pop().continue_()
