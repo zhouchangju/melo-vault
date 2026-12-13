@@ -1,0 +1,56 @@
+# 原音质曲库与私网访问
+
+## 哪台机器负责什么
+
+- Mac 保留原始音乐和迁移时的本地数据库。在云端接管前，继续使用本机伴听页。
+- 云端 Linux 主机保存可逐字节校验的原始音频。Navidrome 和 Melo Vault 在同一台主机上使用本机回环通信。切换后，所有设备都用同一个私网 HTTPS 网址，喜欢、歌单规则和队列写入云端数据库。
+- 每台设备独立管理音频缓存。换浏览器、浏览器配置文件或访问地址后，原来的离线副本可能不可用。服务器无需为不同设备保存不同音质的副本。
+
+## 已部署服务的结构
+
+| 项目 | 路径或入口 |
+|---|---|
+| 原文件 | `/srv/melo-vault/music`，服务用户只读 |
+| 程序 | `/opt/melo-vault/current`，指向当前发布目录 |
+| 独立 Python | `/opt/melo-vault/python/bin/python3.12` |
+| 数据目录 | `/var/lib/melo-vault`，仅 `melovault` 可访问 |
+| Melo Vault | `catalog.sqlite3` 和 `runtime/audio-index.json` |
+| Navidrome | `runtime/data/navidrome.db` 与 `runtime/data/plugins/` |
+| 音乐服务 | `melo-navidrome.service`，监听 `127.0.0.1:4533` |
+| 伴听页 | `melo-relay.service`，监听 `127.0.0.1:4534` |
+| 增量导入后刷新 | `/opt/melo-vault/refresh-library` 运行 `melo-refresh.service` |
+| 独立私网进程 | `melo-tailscale.service`，用户态网络，使用 `/run/melo-net/tailscaled.sock` |
+
+## 私网切换
+
+1. 先在两边停止编辑歌单和播放。保存各自的 SQLite 一致性备份，核对 Mac 从首次复制后新增的偏好、收听记录、歌单和队列。云端尚未接管时可以重新迁移最新快照。云端已经有独立写入时，先合并差异，勿直接覆盖。
+2. 确认服务器与本机使用相同 Navidrome 版本。复制数据库时保留原曲目 ID、账号和内部回环地址，更新 Linux 库路径、插件路径、封面和音频分析引用。核对原文件哈希并重建[原音频索引](audio-index.md)。不要把运行中的数据库主文件单独复制，也不要让两个服务同时写同一份数据库。
+3. 由私网所有者批准服务器加入正确的 Tailscale 网络。检查该网的访问规则，只允许自己的设备访问播放器。启用 HTTPS 证书时，设备完整域名会进入公开证书透明度记录。见 [HTTPS 说明](https://tailscale.com/docs/how-to/set-up-https-certificates)。
+4. 取该设备的完整 `.ts.net` 域名，按[接力域名配置](audio-index.md)将含 `:443` 的 HTTPS 地址写入用户私有的 `runtime/private.url`。重启接力服务。使用下面的专用套接字配置 [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)。不要打开 Funnel 或公网音乐端口。
+5. 在 Mac 和手机上通过同一 HTTPS 地址登录，测试实际音频、进度拖动、接力和离线重开。确认后更新书签，停止从旧入口改动个人数据。旧入口与云端不会自动双向同步数据库。
+
+以下命令适用于已经安装并配置专用服务的 Linux 主机。首次运行 up 时按提示在官方页面登录。最后两行在域名、证书与接力服务配置就绪后运行。
+
+```sh
+systemctl enable --now melo-tailscale.service
+ts=/opt/melo-net/tailscale
+sock=/run/melo-net/tailscaled.sock
+"$ts" --socket="$sock" up --accept-dns=false --accept-routes=false --hostname=melo-vault
+"$ts" --socket="$sock" status
+"$ts" --socket="$sock" serve --bg --https=443 http://127.0.0.1:4534
+"$ts" --socket="$sock" serve status
+```
+
+使用自有域名需要独立配置 DNS、证书、访问控制和接力服务的来源校验。仅购买或配置域名不会限制访问者。
+
+## 日常维护
+
+在 Mac 上用[原文件增量同步](sync-originals.md)添加歌曲。同一路径内容发生变化时，先人工确认录音版本。增量工具不会删除云端曲目。同步后检查可用空间和服务状态。
+
+```sh
+df -h /srv/melo-vault/music
+systemctl is-active melo-navidrome melo-relay
+systemctl status melo-refresh --no-pager
+```
+
+定期在独立设备上保存云端数据库的一致性备份及插件日志。手机缓存可以被系统回收，不能替代备份。回退时先停止云端写入并保存新增记录，再恢复旧服务；不要让两端独立积累偏好。

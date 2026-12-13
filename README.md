@@ -1,6 +1,6 @@
 # Melo Vault
 
-Melo Vault 保存你的历次 QQ 音乐歌单，用场景和明确的个人反馈选歌。Navidrome 管理你自己提供的音频。JellyBox 用于原生播放与离线下载，附带的伴听页让手机和 Mac 在同一曲目位置继续播放。
+Melo Vault 保存你的历次 QQ 音乐歌单，用场景和明确的个人反馈选歌。Navidrome 管理你自己提供的音频。伴听页支持原音质缓存、离线播放，以及手机和 Mac 之间的在线接力。JellyBox 也可以作为独立的原生客户端。
 
 ## 已部署的 Mac
 
@@ -20,6 +20,18 @@ melo connect --relay --copy-password
 使用 [JellyBox](https://jellybox.app/navidrome) 时，选择 Navidrome，运行 `melo connect --copy-password` 获得地址、用户名和播放器口令。播放器和伴听页的口令相互独立。JellyBox 内的接力由厂商的 [Link 服务](https://jellybox.app/continuity) 提供。伴听页的接力完全在你自己的服务和浏览器之间运行，两个系统各自保存播放队列。
 
 `melo doctor` 检查本机运行状态。退出登录或重启电脑后运行 `melo up`。要关闭两项服务，运行 `melo down`。这些命令不设置定时任务，也不代为修改网络。
+
+## 离线音乐与私网服务器
+
+在本机回环地址或私网 HTTPS 页面打开设备菜单，选择 **离线音乐**。先开启 **允许此设备离线播放**，再选择保留当前歌曲、当前选歌结果或完整曲库。请在稳定 Wi-Fi 下下载，等页面提示完成后再断网。通过普通私网 IP 的 HTTP 页面仍可在线听歌。
+
+首次使用或音频有变化时，在曲库所在主机按[原文件索引文档](docs/audio-index.md)更新校验信息。Mac 使用默认目录时可运行：
+
+```sh
+python3.12 -m melo_vault.audio_index --home "$HOME/.melo-vault" --music-dir "$HOME/Music/Melo Vault"
+```
+
+[离线使用说明](docs/offline.md) · [Linux 服务与私网切换](docs/hosting.md) · [增量同步原件](docs/sync-originals.md)
 
 ## 第一次安装
 

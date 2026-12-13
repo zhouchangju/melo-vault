@@ -1,0 +1,642 @@
+"use strict";
+
+const shellCache = "melo-shell-v1";
+const shellPaths = ["/", "/app.css", "/app.js", "/offline.js", "/manifest.webmanifest", "/icon.svg"];
+const originalsPrefix = "/.melo-offline/";
+const autoBudget = 1024 ** 3;
+const trackLimit = 64 * 1024 ** 2;
+const trackLimitError = "单首离线原件不能超过 64 MiB。";
+const preloadLimit = 12 * 1024 ** 2;
+const chunkSize = 1024 ** 2;
+const bindings = new Map();
+const connections = new Map();
+const transfers = new Map();
+let database;
+let syncInFlight;
+let onlineIndex;
+let fence = 0;
+let changes = Promise.resolve();
+
+self.addEventListener("install", (event) => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(shellCache);
+    await cache.addAll(shellPaths.map((path) => new Request(path, { cache: "reload" })));
+    await self.skipWaiting();
+  })());
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((key) => key.startsWith("melo-shell-") && key !== shellCache)
+      .map((key) => caches.delete(key)));
+    await self.clients.claim();
+  })());
+});
+
+function db() {
+  database ??= new Promise((resolve, reject) => {
+    const request = indexedDB.open("melo-originals", 1);
+    request.onupgradeneeded = () => {
+      for (const name of ["settings", "tracks", "originals", "clients"]) request.result.createObjectStore(name);
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  }).catch((error) => {
+    database = undefined;
+    throw error;
+  });
+  return database;
+}
+
+function result(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function transaction(names, mode, operation) {
+  const tx = (await db()).transaction(names, mode);
+  const done = new Promise((resolve, reject) => {
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error ?? new Error("存储操作已取消。"));
+  });
+  const stores = Object.fromEntries(names.map((name) => [name, tx.objectStore(name)]));
+  const work = Promise.resolve().then(() => operation(stores)).catch((error) => {
+    try { tx.abort(); } catch {}
+    throw error;
+  });
+  const [value] = await Promise.all([work, done]);
+  return value;
+}
+
+const read = (store, key) => transaction([store], "readonly", (stores) => result(stores[store].get(key)));
+const settings = () => read("settings", "active");
+const identity = (item) => JSON.stringify([item.key, item.nav_id]);
+const audioPath = (item) => "/api/audio?" + new URLSearchParams({ key: item.key, nav_id: item.nav_id });
+const hexHash = /^[0-9a-f]{64}$/;
+const allStores = ["settings", "tracks", "originals", "clients"];
+
+function mutate(work) {
+  const operation = changes.then(work);
+  changes = operation.catch(() => {});
+  return operation;
+}
+
+function resetBindings() {
+  bindings.clear();
+  onlineIndex = undefined;
+  for (const transfer of transfers.values()) transfer.abort?.();
+  transfers.clear();
+}
+
+async function announceReset(except) {
+  const clients = await self.clients.matchAll({ type: "window" });
+  for (const client of clients) {
+    if (client.id !== except) client.postMessage({ type: "melo-offline-reset" });
+  }
+}
+
+function replaceProfile(next) {
+  return transaction(allStores, "readwrite", (stores) => {
+    for (const name of allStores) stores[name].clear();
+    if (next) stores.settings.put(next, "active");
+  });
+}
+
+function endSession(clientId, purge) {
+  fence++;
+  syncInFlight = undefined;
+  resetBindings();
+  return mutate(async () => {
+    if (purge) {
+      await replaceProfile(null);
+    } else {
+      await transaction(["settings", "clients"], "readwrite", async ({ settings, clients }) => {
+        const profile = await result(settings.get("active"));
+        clients.clear();
+        if (profile) settings.put({ ...profile, locked: true, generation: crypto.randomUUID() }, "active");
+      });
+    }
+    await announceReset(clientId);
+  });
+}
+
+function parseIndex(data) {
+  if (typeof data.scope !== "string" || !data.scope || !Array.isArray(data.items)) throw new Error("曲库索引无效。");
+  const items = new Map();
+  for (const item of data.items) {
+    if (item?.playable !== true || typeof item.key !== "string" || !item.key
+      || typeof item.nav_id !== "string" || !item.nav_id || !hexHash.test(item.sha256)
+      || !Number.isSafeInteger(item.size) || item.size <= 0) continue;
+    items.set(identity(item), {
+      key: item.key, nav_id: item.nav_id, sha256: item.sha256, size: item.size,
+      title: typeof item.title === "string" ? item.title : "",
+      artists: Array.isArray(item.artists) ? item.artists.filter((name) => typeof name === "string") : [],
+      album: typeof item.album === "string" ? item.album : "",
+      duration: Number.isFinite(item.duration) ? item.duration : 0,
+    });
+  }
+  return { scope: data.scope, items };
+}
+
+function getIndex() {
+  if (!syncInFlight) {
+    const requestedFence = fence;
+    const operation = (async () => {
+      const response = await fetch("/api/cache-index", { cache: "no-store", signal: AbortSignal.timeout(10_000) });
+      if (!response.ok) {
+        throw Object.assign(new Error("暂时无法读取离线曲库索引。"), { status: response.status });
+      }
+      return { ...parseIndex(await response.json()), requestedFence };
+    })().finally(() => {
+      if (syncInFlight === operation) syncInFlight = undefined;
+    });
+    syncInFlight = operation;
+  }
+  return syncInFlight;
+}
+
+function connect(clientId, implicit = false) {
+  const pending = connections.get(clientId);
+  if (pending?.fence === fence) {
+    if (!implicit) pending.implicit = false;
+    return pending.done;
+  }
+  const existing = bindings.get(clientId);
+  if (!implicit && existing?.awaitingConnect) {
+    existing.awaitingConnect = false;
+    return Promise.resolve(existing);
+  }
+
+  const connection = { fence, implicit };
+  connection.done = bindOnline(clientId).then((binding) => {
+    binding.awaitingConnect = connection.implicit;
+    return binding;
+  }).finally(() => {
+    if (connections.get(clientId) === connection) connections.delete(clientId);
+  });
+  connections.set(clientId, connection);
+  return connection.done;
+}
+
+async function bindOnline(clientId) {
+  const { scope, items, requestedFence } = await getIndex();
+  return mutate(async () => {
+    if (requestedFence !== fence) throw new Error("离线会话已切换。");
+    const previous = await settings();
+    let profile = previous;
+    if (previous?.scope !== scope) {
+      if (previous) resetBindings();
+      profile = { scope, generation: crypto.randomUUID(), enabled: false };
+      await replaceProfile(profile);
+      if (previous) await announceReset(clientId);
+    } else {
+      if (profile.locked) {
+        profile = { ...profile, locked: false };
+        await transaction(["settings"], "readwrite", ({ settings }) => settings.put(profile, "active"));
+      }
+      if (items.size) await reconcileOriginals(profile, items);
+    }
+    onlineIndex = { generation: profile.generation, items };
+    const live = await self.clients.matchAll({ type: "window" });
+    const ids = new Set(live.map((client) => client.id));
+    await transaction(["clients"], "readwrite", async ({ clients }) => {
+      for (const id of await result(clients.getAllKeys())) {
+        if (!ids.has(id)) {
+          clients.delete(id);
+          bindings.delete(id);
+        }
+      }
+      clients.put({ generation: profile.generation, mode: "online" }, clientId);
+    });
+    const binding = {
+      generation: profile.generation, mode: "online",
+      get items() {
+        return onlineIndex?.generation === this.generation ? onlineIndex.items : new Map();
+      },
+    };
+    bindings.set(clientId, binding);
+    return binding;
+  });
+}
+
+async function openOffline(clientId) {
+  const requestedFence = fence;
+  let reachable = false;
+  try {
+    await fetch("/api/home", { cache: "no-store", signal: AbortSignal.timeout(4000) });
+    reachable = true;
+  } catch {}
+  if (reachable) return null;
+  return mutate(async () => {
+    if (requestedFence !== fence) return null;
+    const profile = await settings();
+    if (!profile?.enabled || profile.locked) return null;
+    const binding = { generation: profile.generation, mode: "offline" };
+    const info = await inventory(binding);
+    if (!info.tracks.length) return null;
+    await transaction(["clients"], "readwrite", ({ clients }) => clients.put(binding, clientId));
+    bindings.set(clientId, binding);
+    return info;
+  });
+}
+
+async function bindingFor(clientId, mode, allowNew = false) {
+  if (!clientId) return null;
+  const binding = bindings.get(clientId) ?? await read("clients", clientId);
+  if (!binding && allowNew) return connect(clientId, true);
+  if (binding?.mode !== mode) return null;
+  const profile = await settings();
+  if (profile?.generation !== binding.generation || profile.locked) return null;
+  if (mode === "offline") return profile.enabled ? binding : null;
+  return binding.items ? binding : connect(clientId, true);
+}
+
+async function reconcileOriginals(profile, items) {
+  const currentByRecording = new Map();
+  const currentByHash = new Map();
+  for (const item of items.values()) {
+    currentByRecording.set(item.nav_id, item);
+    currentByHash.set(item.sha256, item);
+  }
+  await updateTracks(profile, async (stores) => {
+    for (const entry of await result(stores.tracks.getAll())) {
+      const current = currentByRecording.get(entry.nav_id);
+      if (!current || current.sha256 === entry.sha256) continue;
+      const alias = currentByHash.get(entry.sha256);
+      if (alias) stores.tracks.put({ ...entry, ...alias }, entry.sha256);
+      else removeOriginal(stores, entry.sha256);
+    }
+  });
+}
+
+function currentOriginal(binding, item) {
+  const current = binding.items.get(identity(item));
+  return current?.sha256 === item.sha256 && current.size === item.size;
+}
+
+async function inventory(binding) {
+  return transaction(["settings", "tracks"], "readonly", async ({ settings, tracks }) => {
+    const profile = await result(settings.get("active"));
+    if (profile?.generation !== binding.generation) throw new Error("离线会话已切换。");
+    const entries = await result(tracks.getAll());
+    entries.sort((left, right) => right.used - left.used);
+    return { enabled: profile.enabled, tracks: entries };
+  });
+}
+
+function trim(stores, entries, budget) {
+  const unpinned = entries.filter((entry) => !entry.pinned).sort((left, right) => left.used - right.used);
+  let bytes = unpinned.reduce((sum, entry) => sum + entry.size, 0);
+  for (const entry of unpinned) {
+    if (bytes <= budget) break;
+    removeOriginal(stores, entry.sha256);
+    bytes -= entry.size;
+  }
+}
+
+function removeOriginal(stores, hash) {
+  stores.tracks.delete(hash);
+  stores.originals.delete(IDBKeyRange.bound([hash, 0], [hash, Number.MAX_SAFE_INTEGER]));
+}
+
+function updateTracks(binding, operation) {
+  return transaction(["settings", "tracks", "originals"], "readwrite", async (stores) => {
+    const profile = await result(stores.settings.get("active"));
+    if (profile?.generation !== binding.generation) throw new Error("离线会话已切换。");
+    return operation(stores);
+  });
+}
+
+function touch(binding, sha256, pin = false) {
+  return updateTracks(binding, async ({ tracks }) => {
+    const entry = await result(tracks.get(sha256));
+    if (!entry) return false;
+    tracks.put({ ...entry, pinned: entry.pinned || pin, used: Date.now() }, sha256);
+    return true;
+  });
+}
+
+async function verifyAndStore(binding, item, bytes, type, pinned) {
+  if (bytes.byteLength !== item.size) throw new Error("原件长度与曲库索引不符。");
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  if (hash !== item.sha256) throw new Error("原件校验失败，未保存。");
+  await mutate(async () => {
+    if (!currentOriginal(binding, item)) throw new Error("原件已更新，请重新选择下载。");
+    await updateTracks(binding, async (stores) => {
+      const entries = await result(stores.tracks.getAll());
+      const existing = entries.find((entry) => entry.sha256 === hash);
+      const entry = { ...item, type, pinned: pinned || !!existing?.pinned, used: Date.now() };
+      // WebKit cannot reliably persist worker-created Blobs. Byte chunks also keep seeks bounded.
+      if (!existing) {
+        for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
+          stores.originals.put(bytes.slice(offset, offset + chunkSize).buffer, [hash, offset / chunkSize]);
+        }
+      }
+      stores.tracks.put(entry, hash);
+      trim(stores, [...entries.filter((prior) => prior.sha256 !== hash), entry], autoBudget);
+    });
+  });
+}
+
+function fullOriginal(response, item) {
+  if (response.status !== 200 && response.status !== 206) return false;
+  if (response.status === 206 &&
+    response.headers.get("Content-Range") !== `bytes 0-${item.size - 1}/${item.size}`) return false;
+  const length = response.headers.get("Content-Length");
+  return !length || Number(length) === item.size;
+}
+
+function storeTransfer(binding, item, work, { abort, clientId, job, prefetch } = {}) {
+  const key = `${binding.generation}/${item.sha256}`;
+  const transfer = {
+    abort, clientId, job, prefetch,
+    done: work.finally(() => {
+      if (transfers.get(key) === transfer) transfers.delete(key);
+    }),
+  };
+  transfer.done.catch(() => {});
+  transfers.set(key, transfer);
+  return transfer;
+}
+
+function activeTransfer(binding, item) {
+  return transfers.get(`${binding.generation}/${item.sha256}`);
+}
+
+async function download(binding, key, pin, clientId, job, hash, cancelled) {
+  const item = binding.items.get(key);
+  if (pin && item?.sha256 !== hash) throw new Error("原件已更新，请重新选择下载。");
+  if (!item || cancelled() || (!pin && item.size > preloadLimit)) return;
+  if (item.size > trackLimit) throw new Error(trackLimitError);
+  if (await touch(binding, item.sha256, pin)) return;
+  const pending = activeTransfer(binding, item);
+  if (pending) {
+    if (!pin) return;
+    await pending.done.catch(() => {});
+    if (await touch(binding, item.sha256, pin)) return;
+    const replacement = activeTransfer(binding, item);
+    if (replacement) {
+      await replacement.done;
+      if (await touch(binding, item.sha256, pin)) return;
+    }
+  }
+  if (cancelled()) return;
+  if (!currentOriginal(binding, item)) throw new Error("原件已更新，请重新选择下载。");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), pin ? 180_000 : 75_000);
+  const work = (async () => {
+    const response = await fetch(audioPath(item), { cache: "no-store", signal: controller.signal });
+    try {
+      if (!response.body || !fullOriginal(response, item)) throw new Error("没有收到完整原件。");
+      const bytes = new Uint8Array(item.size);
+      let offset = 0;
+      const reader = response.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value.byteLength > bytes.length - offset) throw new Error("原件长度与曲库索引不符。");
+        bytes.set(value, offset);
+        offset += value.byteLength;
+      }
+      if (controller.signal.aborted) throw new Error("下载已取消。");
+      await verifyAndStore(binding, item, bytes.subarray(0, offset), response.headers.get("Content-Type") || "", pin);
+    } finally {
+      controller.abort();
+    }
+  })().finally(() => clearTimeout(timeout));
+  await storeTransfer(binding, item, work, {
+    abort: () => controller.abort(), clientId, job, prefetch: !pin,
+  }).done;
+}
+
+function trackOriginal(event, binding, item, response) {
+  const reader = response.body.getReader();
+  const pieces = [];
+  let seen = 0;
+  let finish;
+  let settle;
+  const done = new Promise((resolve, reject) => { finish = resolve; settle = reject; });
+  const transfer = storeTransfer(binding, item, done);
+  event.waitUntil(transfer.done.catch(() => {}));
+  const stream = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          if (seen === item.size) {
+            new Blob(pieces).arrayBuffer().then((bytes) => verifyAndStore(
+              binding, item, new Uint8Array(bytes), response.headers.get("Content-Type") || "", false,
+            )).then(finish, settle);
+          } else finish();
+          return;
+        }
+        seen += value.byteLength;
+        if (seen <= item.size) pieces.push(value);
+        else pieces.length = 0;
+        controller.enqueue(value);
+      } catch (error) {
+        controller.error(error);
+        settle(error);
+      }
+    },
+    cancel(reason) {
+      finish();
+      return reader.cancel(reason);
+    },
+  });
+  return new Response(stream, response);
+}
+
+function originalBody(binding, hash, start, end) {
+  let offset = start;
+  return new ReadableStream({
+    async pull(controller) {
+      const number = Math.floor(offset / chunkSize);
+      const bytes = await transaction(["settings", "originals"], "readonly", async ({ settings, originals }) => {
+        const profile = await result(settings.get("active"));
+        if (profile?.generation !== binding.generation || (binding.mode === "offline" && !profile.enabled)) return null;
+        return result(originals.get([hash, number]));
+      });
+      if (!bytes) throw new Error("原件已移除。");
+      const skip = offset % chunkSize;
+      const length = Math.min(end - offset + 1, bytes.byteLength - skip);
+      controller.enqueue(new Uint8Array(bytes, skip, length));
+      offset += length;
+      if (offset > end) controller.close();
+    },
+  });
+}
+
+function serveOriginal(binding, entry, request) {
+  const { sha256, size, type } = entry;
+  const headers = new Headers({
+    "Accept-Ranges": "bytes", "Content-Type": type || "application/octet-stream",
+    "Cache-Control": "no-store",
+  });
+  const range = request.headers.get("Range");
+  if (range && request.method === "GET") {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(range);
+    let start = Number(match?.[1] || 0);
+    let end = match?.[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+    if (match && !match[1] && match[2]) {
+      const suffix = Number(match[2]);
+      start = suffix > 0 ? Math.max(0, size - suffix) : size;
+      end = size - 1;
+    }
+    if (!match || (!match[1] && !match[2]) || start > end || start >= size) {
+      headers.set("Content-Range", `bytes */${size}`);
+      return new Response(null, { status: 416, headers });
+    }
+    headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
+    headers.set("Content-Length", String(end - start + 1));
+    return new Response(originalBody(binding, sha256, start, end), { status: 206, headers });
+  }
+  headers.set("Content-Length", String(size));
+  return new Response(request.method === "HEAD" ? null : originalBody(binding, sha256, 0, size - 1), { headers });
+}
+
+async function cachedOriginal(binding, sha256) {
+  return transaction(["settings", "tracks"], "readwrite", async (stores) => {
+    const profile = await result(stores.settings.get("active"));
+    if (profile?.generation !== binding.generation || (binding.mode === "offline" && !profile.enabled)) return null;
+    const entry = await result(stores.tracks.get(sha256));
+    if (!entry) return null;
+    stores.tracks.put({ ...entry, used: Date.now() }, sha256);
+    return entry;
+  });
+}
+
+async function feedAudio(event, url) {
+  const request = event.request;
+  let binding;
+  let item;
+  try {
+    binding = await bindingFor(event.clientId, "online", true);
+    const key = identity({ key: url.searchParams.get("key"), nav_id: url.searchParams.get("nav_id") });
+    item = binding?.items.get(key);
+    if (item) {
+      let entry = await cachedOriginal(binding, item.sha256);
+      const transfer = activeTransfer(binding, item);
+      if (!entry && transfer?.prefetch) {
+        const timer = setTimeout(() => transfer.abort(), 1800);
+        try {
+          await transfer.done.catch(() => {});
+        } finally {
+          clearTimeout(timer);
+        }
+        item = binding.items.get(key);
+        entry = item && await cachedOriginal(binding, item.sha256);
+      }
+      if (entry && currentOriginal(binding, item)) return serveOriginal(binding, entry, request);
+    }
+  } catch {}
+  const response = await fetch(request);
+  if (!item || request.method !== "GET" || !response.body || item.size > trackLimit
+    || !fullOriginal(response, item) || !currentOriginal(binding, item) || activeTransfer(binding, item)) return response;
+  return trackOriginal(event, binding, item, response);
+}
+
+async function localAudio(event, hash) {
+  try {
+    const binding = hexHash.test(hash) && await bindingFor(event.clientId, "offline");
+    const entry = binding && await cachedOriginal(binding, hash);
+    if (entry) return serveOriginal(binding, entry, event.request);
+  } catch {}
+  return new Response(null, { status: 404 });
+}
+
+self.addEventListener("fetch", (event) => {
+  const request = event.request;
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin || !["GET", "HEAD"].includes(request.method)) return;
+  if (url.pathname === "/api/audio") {
+    event.respondWith(feedAudio(event, url));
+  } else if (url.pathname.startsWith(originalsPrefix)) {
+    event.respondWith(localAudio(event, url.pathname.slice(originalsPrefix.length)));
+  } else if (shellPaths.includes(url.pathname) && request.method === "GET") {
+    event.respondWith(fetch(request).catch(async () => {
+      const cache = await caches.open(shellCache);
+      return await cache.match(url.pathname) || Response.error();
+    }));
+  }
+});
+
+async function handle(clientId, data, cancelled) {
+  if (data.action === "clear" || data.action === "expire") return endSession(clientId, data.action === "clear");
+  if (data.action === "connect") return inventory(await connect(clientId));
+  if (data.action === "refresh") {
+    const before = fence;
+    await Promise.allSettled([connections.get(clientId)?.done, syncInFlight]);
+    if (before !== fence) throw new Error("离线会话已切换。");
+    return inventory(await bindOnline(clientId));
+  }
+  if (data.action === "open-offline") return openOffline(clientId);
+  if (data.action === "cancel") {
+    for (const transfer of transfers.values()) {
+      if (transfer.clientId === clientId && transfer.job === data.job) transfer.abort?.();
+    }
+    return;
+  }
+  const binding = await bindingFor(clientId, "online") || await bindingFor(clientId, "offline");
+  if (!binding) throw new Error("离线曲库暂不可用。");
+  if (data.action === "list") return inventory(binding);
+  if (data.action === "enable") {
+    return transaction(["settings"], "readwrite", async ({ settings }) => {
+      const profile = await result(settings.get("active"));
+      if (profile?.generation !== binding.generation) throw new Error("离线会话已切换。");
+      settings.put({ ...profile, enabled: data.enabled === true }, "active");
+    });
+  }
+  if (data.action === "remove" || data.action === "trim") {
+    return updateTracks(binding, async (stores) => {
+      if (data.action === "trim") {
+        trim(stores, await result(stores.tracks.getAll()), 0);
+      } else if (hexHash.test(data.hash)) {
+        removeOriginal(stores, data.hash);
+      }
+    });
+  }
+  if (binding.mode !== "online") throw new Error("联网后可下载歌曲。");
+  if (data.action === "plan") {
+    const items = data.target === "library" ? binding.items : new Map(
+      (data.keys || []).map((key) => [key, binding.items.get(key)]).filter(([, item]) => item),
+    );
+    const seen = new Set();
+    const plan = [];
+    for (const [key, item] of items) {
+      if (seen.has(item.sha256)) continue;
+      seen.add(item.sha256);
+      plan.push({ key, hash: item.sha256, size: item.size });
+    }
+    if (plan.length === 1 && plan[0].size > trackLimit) throw new Error(trackLimitError);
+    return plan;
+  }
+  if (data.action === "pin" || data.action === "preload") {
+    await download(binding, data.key, data.action === "pin", clientId, data.job, data.hash, cancelled);
+    return;
+  }
+  throw new Error("未知离线操作。");
+}
+
+const cancelledJobs = new Map();
+self.addEventListener("message", (event) => {
+  const clientId = event.source?.id;
+  const port = event.ports[0];
+  if (!clientId || !port || event.data?.type !== "melo-offline") return;
+  const data = event.data;
+  const job = `${clientId}/${data.job}`;
+  if (data.action === "cancel") {
+    const previous = cancelledJobs.get(job);
+    if (previous) clearTimeout(previous);
+    cancelledJobs.set(job, setTimeout(() => cancelledJobs.delete(job), 200_000));
+  }
+  event.waitUntil(handle(clientId, data, () => cancelledJobs.has(job)).then(
+    (value) => port.postMessage({ value }),
+    (error) => port.postMessage({ error: error.name === "QuotaExceededError" ? "设备存储空间不足。" : error.message }),
+  ).finally(() => port.close()));
+});

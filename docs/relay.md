@@ -1,12 +1,12 @@
 # 私网接力页的接口
 
-JellyBox 负责日常播放和离线。这个页面只在同一个用户的浏览器之间接力，让 Mac、iPhone、Android 能在没有 Link 账号的情况下继续听。它不控制 JellyBox 原生会话。只提供选歌、场景反馈、队列和接力，不重复开发完整曲库客户端。
+伴听页负责在线接力和[本机离线播放](offline.md)。这个页面只在同一个用户的浏览器之间接力，让 Mac、iPhone、Android 能在没有 Link 账号的情况下继续听。它不控制 JellyBox 原生会话。离线队列只在当前设备播放，不会上报或接管在线会话。
 
 ## 入口与约束
 
-服务只监听 127.0.0.1，默认 4534。远端只用本机 Tailscale 私网转发，外部 Host 白名单来自 runtime/private.url 的主机名。不开 CORS。静态资源仅有 /、/app.css、/app.js 和同目录明确允许的图形。禁止外部字体、脚本、远端封面、内联事件与内联脚本。所有真实文本来自接口，按纯文本展示。不要将任何登录值写入地址、日志、浏览器本地存储或接口响应。
+服务只监听 127.0.0.1，默认 4534。远端只用本机 Tailscale 私网转发，外部 Host 白名单来自 runtime/private.url 的主机名。不开 CORS。只提供白名单中的主页、脚本、样式、清单和图标。禁止外部字体、脚本、远端封面、内联事件与内联脚本。所有真实文本来自接口，按纯文本展示。不要将任何登录值写入地址、日志、浏览器本地存储或接口响应。
 
-所有 API 均同源，路径以 /api/ 开头。POST 接收 application/json，要求 Origin 与当前允许的 Host 一致。登录使用普通听众口令，服务端校验文件、限速、颁发 HttpOnly SameSite=Strict 会话。登出撤销会话。访问 API 的 401 表示需要登录。其他错误是有意义的 HTTP 状态和 {"error":"中文说明"}。不要把底层异常、用户路径或登录凭据返回给浏览器。静态页和响应不缓存个人数据。使用 POST 约束写入，限制请求体。
+所有 API 均同源，路径以 /api/ 开头。POST 接收 application/json，要求 Origin 与当前允许的 Host 一致。登录使用普通听众口令，服务端校验文件、限速、颁发 HttpOnly SameSite=Strict 会话。登出撤销会话。访问 API 的 401 表示需要登录。其他错误是有意义的 HTTP 状态和 {"error":"中文说明"}。不要把底层异常、用户路径或登录凭据返回给浏览器。API 使用 no-store。浏览器将通过完整性检查的原件保存在站点数据库中，主动退出时清除。使用 POST 约束写入，限制请求体。
 
 服务端在登录和会话校验时读取 `listener.password`。口令文件更改、缺失或失去私有文件权限时，撤销原有会话。文件恢复后，用户须重新登录。
 
@@ -24,6 +24,7 @@ JellyBox 负责日常播放和离线。这个页面只在同一个用户的浏�
 | POST /api/preferences | keys 含最多 100 个当前曲库的曲目键。scene 是场景名或空字符串 | {"states":{"曲目键":{"global":["like"],"scene":["fit"]}}} |
 | POST /api/feedback | key、action，可选 scene、days、note。动作 like、dislike、avoid、fit、snooze、reset。除 reset 外可传布尔值 enabled | 省略 enabled 时返回 {"ok":true}。传入时返回 {"ok":true,"removed":布尔值} |
 | POST /api/sync | {} | 和 GET /api/home 一致。只同步 Navidrome 和本地事件，不修改远端歌单 |
+| GET /api/cache-index | 无 | 当前账号的原音频大小、SHA-256 和曲目标识，见[索引说明](audio-index.md) |
 | GET 或 HEAD /api/audio?key=... | 可播放的曲目 key。可带队列条目的 nav_id 来校验录音，支持单段 Range | 只传输同一后端的受控音频，支持 206、Content-Range、Content-Type、Content-Length、Accept-Ranges，处理 416 |
 | GET /api/state | 无 | 当前会话对象 |
 | POST /api/transport | 下方的播放动作 | 执行后的会话对象。播放记录上报失败时可附带 `reporting_warning`。陈旧操作返回 409 和 {"error":"播放已转移","state":会话对象} |
@@ -39,6 +40,10 @@ JellyBox 负责日常播放和离线。这个页面只在同一个用户的浏�
 ```json
 {"epoch":0,"owner":"","label":"","index":0,"position_ms":0,"playing":false,"items":[],"repeat":"off","shuffle":false}
 ```
+
+`GET /api/state` 和 `POST /api/transport` 支持请求头 `X-Melo-Queue`。首次读取或需要完整队列时传 `full`。成功响应包含 `items` 和 `queue_revision`。随后可传已收到的 `queue_revision`。只有当它与当前队列的 SHA-256 一致时，成功响应才省略 `items`。版本覆盖每个条目的全部字段，保留播放顺序和重复条目。
+
+省略 `items` 时，客户端须用该请求携带的版本对应的队列补全响应。找不到对应队列时，重新读取 `GET /api/state` 并传 `full`。伴听页只在当前登录会话的内存中保留队列。省略请求头时沿用上面的完整响应格式。409 响应中的 `state` 总是完整格式。所有响应均使用 `Cache-Control: no-store`。
 
 - 每个浏览器页面进入已登录状态时用 crypto.getRandomValues 生成新的 device 标识，支持非 HTTPS 的私网浏览器。重新登录后可通过 claim 接回原队列。`owner` 记录当前控制者的 device。label 是易读设备名。epoch 是递增的所有权版本。index 从 0 起，区分重复歌曲。
 - 每次 POST /api/transport 必传 action、device、label、epoch。操作 load 另传 keys 数组、index、position_ms、playing、repeat 和 shuffle。服务端校验每首都可以播放，拒绝空单及越界索引，替换当前队列，授予发起方控制权并增加 epoch。keys 是实际播放顺序。随机模式下加载新队列时，伴听页还会传入打乱前的 source_order。两个数组的曲目及各自出现次数必须一致。

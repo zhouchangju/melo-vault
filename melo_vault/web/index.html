@@ -5,7 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>Melo Vault · 伴听</title>
+  <meta name="theme-color" content="#182123">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="stylesheet" href="/app.css">
+  <script src="/offline.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body data-screen="checking" data-busy="false">
@@ -144,6 +148,7 @@
           <label for="device-label">设备名</label>
           <input id="device-label" type="text" maxlength="32" autocomplete="off">
           <p id="catalog-count" class="muted"></p>
+          <button id="offline-trigger" type="button" class="quiet" aria-haspopup="dialog" hidden>离线音乐</button>
           <button id="logout" type="button" class="quiet">退出登录</button>
         </div>
         <button id="sync" type="button" class="glass icon-button" aria-label="同步曲库" title="同步曲库"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"/></svg></button>
@@ -289,8 +294,42 @@
           <button id="page-next" type="button" class="icon-button" aria-label="下一页"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-chevron"/></svg></button>
         </div>
       </section>
+      <section id="offline-library" class="selection glass" aria-labelledby="offline-library-title" hidden>
+        <div class="offline-heading"><h2 id="offline-library-title">离线音乐</h2><span class="muted">仅此设备</span></div>
+        <p id="offline-empty" class="muted" hidden>本机暂无已验证的原件。</p>
+        <div class="pane">
+          <ul id="offline-playlist" class="offline-list"></ul>
+          <button id="offline-playlist-more" class="quiet" type="button" hidden>显示更多</button>
+        </div>
+      </section>
     </main>
   </div>
+  <dialog id="offline-sheet" class="glass" aria-labelledby="offline-title">
+    <div class="offline-heading">
+      <h2 id="offline-title">离线音乐</h2>
+      <button id="offline-close" type="button" class="quiet" autofocus>完成</button>
+    </div>
+    <label class="offline-toggle"><input id="offline-enabled" type="checkbox"> 允许此设备离线播放</label>
+    <p id="offline-summary" class="muted"></p>
+    <div id="offline-choices" class="offline-actions">
+      <button id="offline-song" type="button" class="quiet">保留当前歌曲</button>
+      <button id="offline-mix" type="button" class="quiet">保留当前歌单</button>
+      <button id="offline-all" type="button" class="quiet">保留整个曲库</button>
+    </div>
+    <div id="offline-confirm" class="offline-actions" hidden>
+      <p id="offline-confirm-text"></p>
+      <button id="offline-confirm-all" type="button" class="quiet">确认下载整个曲库</button>
+    </div>
+    <progress id="offline-progress" aria-label="原件下载进度" hidden></progress>
+    <p id="offline-status" class="muted" role="status"></p>
+    <div class="offline-actions">
+      <button id="offline-cancel" type="button" class="quiet" hidden>取消下载</button>
+      <button id="offline-resume" type="button" class="quiet" hidden>继续下载</button>
+      <button id="offline-trim" type="button" class="quiet">清理自动缓存</button>
+    </div>
+    <ul id="offline-download-list" class="offline-list" aria-label="本机原件"></ul>
+    <button id="offline-storage-more" type="button" class="quiet" hidden>显示更多</button>
+  </dialog>
   <audio id="audio" preload="metadata" hidden></audio>
 </body>
 </html>

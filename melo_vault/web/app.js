@@ -25,7 +25,7 @@ let pending = null;
 let media = null;
 let positionTarget = null;
 let seekEditing = false;
-let pollInFlight = false;
+let pollingSession = null;
 let reportPending = null;
 let stateAvailable = false;
 let pageHidden = false;
@@ -95,16 +95,18 @@ function notice(id, value = "", timeout = 0) {
   if (timeout && value) noticeTimers.set(id, setTimeout(() => notice(id), timeout));
 }
 
-async function request(path, body, { keepalive = false, signIn = false } = {}) {
+async function request(path, body, { keepalive = false, signIn = false, queue = null } = {}) {
   const requestSession = session;
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), path === "/api/sync" ? 90_000 : 10_000);
+  const headers = body === undefined ? {} : { "Content-Type": "application/json" };
+  if (queue !== null) headers["X-Melo-Queue"] = queue;
   try {
     const result = await fetch(path, {
       method: body === undefined ? "GET" : "POST",
       credentials: "same-origin",
       cache: "no-store",
-      headers: body === undefined ? {} : { "Content-Type": "application/json" },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
       keepalive,
@@ -130,21 +132,31 @@ async function request(path, body, { keepalive = false, signIn = false } = {}) {
 }
 
 function setScreen(screen) {
-  const ready = screen === "ready";
+  const local = screen === "offline";
+  const ready = screen === "ready" || local;
   if (!ready && document.body.dataset.screen === "ready") {
     for (const node of animations.keys()) finishAnimation(node);
     renderDiscLabel(null);
   }
-  document.body.dataset.screen = screen;
+  document.body.dataset.screen = ready ? "ready" : screen;
+  document.body.dataset.offline = String(local);
   byId("account").hidden = !ready;
   byId("gate").hidden = ready;
   byId("checking").hidden = screen !== "checking";
   byId("login-form").hidden = screen !== "login";
-  byId("selection").hidden = !ready;
+  byId("selection").hidden = !ready || local;
   byId("playback").hidden = !ready;
+  byId("offline-library").hidden = !local;
+  byId("sync").hidden = local;
+  byId("device-label").disabled = local;
 }
 
-function showLogin(message = "") {
+function showLogin(message = "", offlineAction = "expire") {
+  if (offlineAction !== "keep") {
+    offline?.lock(offlineAction).catch(() => {
+      if (!signedIn) notice("login-status", "离线音乐未能锁定，请清除此站点的数据。");
+    });
+  }
   const wasSignedIn = signedIn;
   signedIn = false;
   if (wasSignedIn) {
@@ -190,6 +202,7 @@ function showLogin(message = "") {
     paneScroll.clear();
     setPane("library");
   }
+  if (!wasSignedIn) renderMediaSession(null, false, false);
   setScreen("login");
   notice("login-status", message);
 }
@@ -204,6 +217,7 @@ async function enter(data) {
     (value) => value.toString(16).padStart(2, "0")).join("");
   signedIn = true;
   setScreen("ready");
+  offline?.start();
   notice("login-status");
   receiveHome(data);
   if (first?.width) {
@@ -218,12 +232,63 @@ async function enter(data) {
   await poll();
 }
 
-async function connect() {
+let connecting = false;
+let nextReconnect = 0;
+const pendingLogout = "melo-pending-logout";
+
+function logoutPending() {
+  try { return localStorage.getItem(pendingLogout) === "1"; }
+  catch { return false; }
+}
+
+async function revokeSession() {
   try {
-    await enter(await request("/api/home"));
+    await request("/api/logout", {}, { signIn: true });
   } catch (error) {
-    if (error.status !== 401) showLogin(error.message);
+    if (error.status !== 401) throw error;
   }
+  if (logoutPending()) localStorage.removeItem(pendingLogout);
+}
+
+async function connect() {
+  if (connecting) return;
+  const currentSession = session;
+  connecting = true;
+  try {
+    if (logoutPending()) {
+      showLogin("请重新登录。", "lock");
+      await revokeSession();
+      return;
+    }
+    const data = await request("/api/home");
+    if (currentSession === session) await enter(data);
+  } catch (error) {
+    if (currentSession !== session) return;
+    if (logoutPending()) {
+      showLogin("已在本机退出，联网后会结束服务器会话。", "lock");
+      return;
+    }
+    if (error.retryable && await useOffline()) return;
+    if (error.status !== 401) showLogin(error.message, "lock");
+  } finally {
+    connecting = false;
+  }
+}
+
+let nextOfflineAttempt = 0;
+
+async function useOffline() {
+  if (!offline) return false;
+  if (offline.local) return true;
+  if (isPlaying() && !audio.error && audio.readyState >= 3) return false;
+  if (Date.now() < nextOfflineAttempt) return false;
+  nextOfflineAttempt = Date.now() + 15_000;
+  if (!await offline.openLocal()) return false;
+  showLogin("", "keep");
+  nextReconnect = Date.now() + 15_000;
+  setScreen("offline");
+  renderOfflinePlayer();
+  return true;
 }
 
 byId("login-form").addEventListener("submit", async (event) => {
@@ -235,6 +300,7 @@ byId("login-form").addEventListener("submit", async (event) => {
   setBusy(work, true);
   notice("login-status");
   try {
+    if (logoutPending()) await revokeSession();
     const password = byId("password").value;
     byId("password").value = "";
     setPasswordVisible(false);
@@ -250,16 +316,26 @@ byId("login-form").addEventListener("submit", async (event) => {
 });
 
 byId("logout").addEventListener("click", async () => {
-  if (!signedIn) return;
+  if (!signedIn && !offline?.local) return;
+  const online = signedIn;
   const login = byId("login");
   login.disabled = true;
   const saved = saveOnExit();
-  showLogin();
+  if (!online) ++session;
+  let marked = false;
   try {
-    await saved;
-    await request("/api/logout", {});
-  } catch (error) {
-    notice("login-status", error.message);
+    localStorage.setItem(pendingLogout, "1");
+    marked = true;
+  } catch {}
+  const cleared = offline?.lock("clear");
+  showLogin("", "keep");
+  try {
+    const [cleanup, revoke] = await Promise.allSettled([cleared, Promise.resolve(saved).then(revokeSession)]);
+    if (cleanup.status === "rejected") {
+      notice("login-status", "离线音乐未能清除，请清除此站点的数据。");
+    } else if (revoke.status === "rejected") {
+      notice("login-status", marked ? "已在本机退出，联网后会结束服务器会话。" : "退出未完成，请清除此站点的数据。");
+    }
   } finally {
     login.disabled = false;
   }
@@ -406,7 +482,8 @@ function togglePanel(triggerId, panelId, focusId) {
   else setPanel(triggerId, panelId, true, byId(focusId));
 }
 
-byId("device-trigger").addEventListener("click", () => togglePanel("device-trigger", "device-panel", "device-label"));
+byId("device-trigger").addEventListener("click", () =>
+  togglePanel("device-trigger", "device-panel", offline?.local ? "offline-trigger" : "device-label"));
 byId("save-toggle").addEventListener("click", () => togglePanel("save-toggle", "save-form", "mix-name"));
 
 document.addEventListener("click", (event) => {
@@ -426,7 +503,7 @@ document.addEventListener("click", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
+  if (event.key !== "Escape" || byId("offline-sheet").open) return;
   for (const [trigger, panel] of [["device-trigger", "device-panel"], ["save-toggle", "save-form"]]) {
     if (byId(trigger).getAttribute("aria-expanded") === "true") {
       closePanel(trigger, panel, true);
@@ -1182,6 +1259,8 @@ byId("sync").addEventListener("click", async () => {
   try {
     const data = await request("/api/sync", {});
     if (currentSession !== session) return;
+    await offline?.start("refresh");
+    if (currentSession !== session) return;
     const lastOffset = Math.max(0, Math.ceil(data.playable / pageSize) - 1) * pageSize;
     const offset = Math.min(catalogProposal.offset, lastOffset);
     let page;
@@ -1329,13 +1408,18 @@ function renderDiscLabel(item) {
 }
 
 function renderDiscSpin() {
-  const spinning = String(isPlaying() && media?.phase === "active" && media.key === track()?.key
-    && media.flowing && !audio.seeking && !audio.error);
+  const flowing = offline?.local
+    ? !audio.paused && !audio.ended && audio.readyState >= 3
+    : isPlaying() && media?.phase === "active" && media.key === track()?.key && media.flowing;
+  const spinning = String(!!flowing && !audio.seeking && !audio.error);
   const player = byId("player");
   if (player.dataset.spinning !== spinning) player.dataset.spinning = spinning;
 }
 
 function renderPlayer() {
+  if (offline?.local) return renderOfflinePlayer();
+  byId("repeat").hidden = false;
+  byId("shuffle").hidden = false;
   const item = track();
   const display = displayTrack();
   const playing = isPlaying();
@@ -1409,6 +1493,50 @@ function renderPlayer() {
   renderMediaSession(item, local, playing);
 }
 
+function renderOfflinePlayer() {
+  const item = offline.local.item;
+  const playing = !!item && !audio.paused && !audio.ended;
+  const player = byId("player");
+  const index = offline.tracks.findIndex((entry) => entry.sha256 === item?.sha256);
+  player.dataset.ready = true;
+  player.dataset.queued = !!item;
+  player.dataset.local = true;
+  player.dataset.playing = playing;
+  player.dataset.pending = false;
+  renderDiscSpin();
+  renderDiscLabel(item);
+  byId("now-title").textContent = item?.title || "选择本机歌曲";
+  byId("now-title").title = item?.title || "";
+  notice("now-artists", item?.artists.join("、"));
+  notice("now-status", playing ? "正在离线播放" : "");
+  for (const id of ["heart", "relay", "shuffle", "repeat"]) byId(id).hidden = true;
+  byId("transport").hidden = false;
+  byId("timeline").hidden = !item;
+  const play = byId("play");
+  play.disabled = !offline.tracks.length;
+  play.title = playing ? "暂停" : "播放";
+  play.setAttribute("aria-label", play.title);
+  play.querySelector("use").setAttribute("href", playing ? "#icon-pause" : "#icon-play");
+  byId("prev").disabled = index <= 0;
+  byId("next").disabled = index < 0 || index >= offline.tracks.length - 1;
+  renderOfflineTimeline();
+  renderMediaSession(item, true, playing);
+}
+
+function renderOfflineTimeline() {
+  const seek = byId("seek");
+  const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
+  seek.disabled = !duration;
+  if (!seekEditing) {
+    seek.max = Math.round(duration * 1000);
+    seek.value = Math.round(audio.currentTime * 1000);
+    seek.setAttribute("aria-valuetext", secondsText(audio.currentTime));
+    byId("elapsed").textContent = secondsText(audio.currentTime);
+    setProgress(seek);
+  }
+  byId("duration").textContent = secondsText(duration || NaN);
+}
+
 function renderMediaSession(item, local, playing) {
   if (!("mediaSession" in navigator)) return;
   navigator.mediaSession.playbackState = local && item ? (playing ? "playing" : "paused") : "none";
@@ -1437,20 +1565,21 @@ function stopLocal(unload = false) {
   }
 }
 
-function useSnapshot(snapshot, source) {
+function useSnapshot(snapshot, source, previous = state) {
   if (!signedIn || snapshot.epoch < state.epoch) return false;
   if (source === "poll" && pending?.remote && snapshot.owner === device && snapshot.epoch > state.epoch) {
     return false;
   }
   stateAvailable = true;
   const changedOwner = snapshot.epoch !== state.epoch || snapshot.owner !== state.owner;
-  if (source === "poll" && !changedOwner && owns()) return true;
-  if (snapshot.items.length !== state.items.length || snapshot.items.some((item, index) => {
-    const previous = state.items[index];
-    return item.key !== previous.key || labelSeed(item) !== labelSeed(previous);
-  })) {
-    queueVersion++;
-  }
+  if (source === "poll" && !changedOwner && (owns() || previous !== state)) return true;
+  const changedQueue = snapshot.queue_revision && state.queue_revision
+    ? snapshot.queue_revision !== state.queue_revision
+    : snapshot.items.length !== state.items.length || snapshot.items.some((item, index) => {
+      const priorItem = state.items[index];
+      return item.key !== priorItem.key || labelSeed(item) !== labelSeed(priorItem);
+    });
+  if (changedQueue) queueVersion++;
   if (changedOwner) {
     seq = 0;
     reportPending = null;
@@ -1468,23 +1597,51 @@ function useSnapshot(snapshot, source) {
   return true;
 }
 
-async function poll() {
-  if (!signedIn || pollInFlight || pageHidden) return;
+async function requestPlayback(path, body, options) {
   const currentSession = session;
-  pollInFlight = true;
+  const { queue_revision: revision, items } = state;
+  const snapshot = await request(path, body, { ...options, queue: revision || "full" });
+  if (currentSession !== session) return null;
+  if (Array.isArray(snapshot.items)) return snapshot;
+  if (revision && snapshot.queue_revision === revision) return { ...snapshot, items };
+  const full = await request("/api/state", undefined, { queue: "full" });
+  if (currentSession !== session) return null;
+  if (!Array.isArray(full.items)) throw new Error("无法读取完整播放队列，请重试。");
+  if (snapshot.reporting_warning) full.reporting_warning = snapshot.reporting_warning;
+  return full;
+}
+
+async function poll() {
+  if (!signedIn && !pageHidden && navigator.onLine && !byId("login").disabled
+      && Date.now() >= nextReconnect && logoutPending()) {
+    nextReconnect = Date.now() + 15_000;
+    await connect();
+    return;
+  }
+  if (offline?.local && !pageHidden && navigator.onLine && Date.now() >= nextReconnect) {
+    if (!audio.paused && !audio.ended) return;
+    nextReconnect = Date.now() + 15_000;
+    await connect();
+    return;
+  }
+  if (!signedIn || pollingSession === session || pageHidden) return;
+  const currentSession = session;
+  const previous = state;
+  pollingSession = currentSession;
   try {
-    const snapshot = await request("/api/state");
-    if (currentSession === session) {
-      useSnapshot(snapshot, "poll");
+    const snapshot = await requestPlayback("/api/state");
+    if (currentSession === session && snapshot) {
+      useSnapshot(snapshot, "poll", previous);
       notice("connection-status");
       flushReport();
       loadPreferences();
     }
   } catch (error) {
-    if (currentSession === session && signedIn) notice("connection-status", error.message);
+    if (currentSession === session && signedIn) {
+      if (!error.retryable || !await useOffline()) notice("connection-status", error.message);
+    }
   } finally {
-    pollInFlight = false;
-    if (currentSession !== session && signedIn) poll();
+    if (pollingSession === currentSession) pollingSession = null;
   }
 }
 
@@ -1496,10 +1653,10 @@ function serialize(operation) {
 
 async function transport(action, epoch, fields, options) {
   const currentSession = session;
-  const snapshot = await request("/api/transport", {
+  const snapshot = await requestPlayback("/api/transport", {
     action, device, label: deviceLabel, epoch, ...fields,
   }, options);
-  if (snapshot.reporting_warning && currentSession === session && state.epoch === epoch) {
+  if (snapshot?.reporting_warning && currentSession === session && state.epoch === epoch) {
     notice("player-status", snapshot.reporting_warning);
   }
   return snapshot;
@@ -1542,8 +1699,12 @@ function flushReport() {
     let retry = false;
     try {
       const snapshot = await transport("update", epoch, { ...fields, seq: ++seq });
-      if (currentSession === session && epoch === state.epoch && owns()) {
-        state = { ...state, items: snapshot.items };
+      if (snapshot && currentSession === session && epoch === state.epoch && owns()) {
+        if (snapshot.epoch > epoch) useSnapshot(snapshot, "poll");
+        else if (snapshot.epoch === epoch && snapshot.items !== state.items) {
+          if (snapshot.queue_revision !== state.queue_revision) queueVersion++;
+          state = { ...state, items: snapshot.items, queue_revision: snapshot.queue_revision };
+        }
       }
     } catch (error) {
       if (reportPending !== update || pageHidden) return;
@@ -1669,8 +1830,9 @@ async function remotePlay(action, fields) {
     const snapshot = await serialize(async () => {
       if (currentSession !== session || pageHidden || epoch !== state.epoch) return null;
       if (action !== "claim") return transport(action, epoch, fields);
-      const fresh = await request("/api/state");
-      if (currentSession !== session || pageHidden || !useSnapshot(fresh, "poll")) return null;
+      const previous = state;
+      const fresh = await requestPlayback("/api/state");
+      if (currentSession !== session || pageHidden || !fresh || !useSnapshot(fresh, "poll", previous)) return null;
       return transport("claim", fresh.epoch, fields);
     });
     if (currentSession !== session) return;
@@ -1768,6 +1930,7 @@ function seekTo(ms) {
 }
 
 function togglePlayback() {
+  if (offline?.local) return offline.toggle();
   if (pending || !stateAvailable) return;
   if (!track()) {
     const index = proposal.items.findIndex((item) => item.playable);
@@ -1785,8 +1948,8 @@ function togglePlayback() {
 byId("play-all").addEventListener("click", () => playProposal());
 byId("claim").addEventListener("click", () => remotePlay("claim", {}));
 byId("play").addEventListener("click", togglePlayback);
-byId("prev").addEventListener("click", previous);
-byId("next").addEventListener("click", () => move(state.index + 1));
+byId("prev").addEventListener("click", () => offline?.local ? offline.move(-1) : previous());
+byId("next").addEventListener("click", () => offline?.local ? offline.move(1) : move(state.index + 1));
 byId("repeat").addEventListener("click", () => {
   if (!owns() || pending) return;
   state = { ...state, repeat: { off: "all", all: "one", one: "off" }[state.repeat] };
@@ -1833,22 +1996,40 @@ byId("seek").addEventListener("input", (event) => {
   byId("elapsed").textContent = time;
   setProgress(event.target);
 });
-byId("seek").addEventListener("change", (event) => seekTo(Number(event.target.value)));
+byId("seek").addEventListener("change", (event) => {
+  const ms = Number(event.target.value);
+  if (offline?.local) {
+    seekEditing = false;
+    setPosition(ms);
+    renderOfflineTimeline();
+  } else seekTo(ms);
+});
 byId("seek").addEventListener("blur", () => {
   if (seekEditing) {
     seekEditing = false;
-    renderTimeline();
+    if (offline?.local) renderOfflineTimeline();
+    else renderTimeline();
   }
 });
 
-audio.addEventListener("timeupdate", () => { if (signedIn && !pending) renderTimeline(); });
-audio.addEventListener("durationchange", () => { if (signedIn && !pending) renderTimeline(); });
+for (const name of ["timeupdate", "durationchange"]) {
+  audio.addEventListener(name, () => {
+    if (offline?.local) renderOfflineTimeline();
+    else if (signedIn && !pending) renderTimeline();
+  });
+}
 audio.addEventListener("waiting", () => {
   if (media) media.flowing = false;
   renderDiscSpin();
 });
 for (const event of ["seeking", "seeked", "volumechange"]) audio.addEventListener(event, renderDiscSpin);
 audio.addEventListener("playing", () => {
+  if (offline?.local) {
+    notice("player-status");
+    renderOfflinePlayer();
+    return;
+  }
+  if (owns()) offline?.preload(state.items[state.index + 1]);
   if (media) media.flowing = true;
   renderDiscSpin();
   if (!pending && owns() && media?.phase === "active" && isPlaying()) {
@@ -1857,6 +2038,7 @@ audio.addEventListener("playing", () => {
   }
 });
 audio.addEventListener("pause", () => {
+  if (offline?.local) return renderOfflinePlayer();
   if (media && audio.paused) media.flowing = false;
   renderDiscSpin();
   if (!pending && owns() && media?.phase === "active" && !audio.ended && !pageHidden) {
@@ -1894,10 +2076,20 @@ async function finishTrack() {
   else if (state.index < state.items.length - 1 || state.repeat === "all") move(state.index + 1);
 }
 audio.addEventListener("ended", () => {
+  if (offline?.local) {
+    if (!byId("next").disabled) offline.move(1);
+    else renderOfflinePlayer();
+    return;
+  }
   renderDiscSpin();
   finishTrack();
 });
 audio.addEventListener("error", () => {
+  if (offline?.local) {
+    renderOfflinePlayer();
+    if (audio.error) notice("player-status", "这台设备无法播放此原件。");
+    return;
+  }
   renderDiscSpin();
   if (!media || !audio.error) return;
   media.failed = true;
@@ -1930,18 +2122,28 @@ window.addEventListener("pageshow", () => {
   renderPlayer();
   poll().then(report);
 });
-window.addEventListener("online", poll);
+window.addEventListener("online", () => {
+  if (logoutPending()) {
+    if (!signedIn) connect();
+    return;
+  }
+  nextReconnect = 0;
+  nextOfflineAttempt = 0;
+  poll();
+});
 document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 
 if ("mediaSession" in navigator) {
   const handlers = {
-    play: () => localPlay(state.index, audio.ended ? 0 : readPosition()),
-    pause,
-    previoustrack: previous,
-    nexttrack: () => move(state.index + 1),
-    seekto: ({ seekTime }) => seekTo(seekTime * 1000),
-    seekbackward: ({ seekOffset = 10 }) => seekTo(readPosition() - seekOffset * 1000),
-    seekforward: ({ seekOffset = 10 }) => seekTo(readPosition() + seekOffset * 1000),
+    play: () => offline?.local ? (audio.paused && offline.toggle()) : localPlay(state.index, audio.ended ? 0 : readPosition()),
+    pause: () => offline?.local ? audio.pause() : pause(),
+    previoustrack: () => offline?.local ? offline.move(-1) : previous(),
+    nexttrack: () => offline?.local ? offline.move(1) : move(state.index + 1),
+    seekto: ({ seekTime }) => offline?.local ? setPosition(seekTime * 1000) : seekTo(seekTime * 1000),
+    seekbackward: ({ seekOffset = 10 }) => offline?.local
+      ? setPosition((audio.currentTime - seekOffset) * 1000) : seekTo(readPosition() - seekOffset * 1000),
+    seekforward: ({ seekOffset = 10 }) => offline?.local
+      ? setPosition((audio.currentTime + seekOffset) * 1000) : seekTo(readPosition() + seekOffset * 1000),
   };
   for (const [action, handler] of Object.entries(handlers)) {
     try {
@@ -1951,6 +2153,19 @@ if ("mediaSession" in navigator) {
     }
   }
 }
+
+const offline = typeof createMeloOffline === "function" ? createMeloOffline({
+  audio,
+  getTargets: () => ({
+    song: track() || previewTrack(),
+    mix: proposal.spec ? proposal.items.filter((item) => item.playable) : [],
+  }),
+  refreshPlayer: renderOfflinePlayer,
+  returnToLogin: () => {
+    if (!signedIn) ++session;
+    showLogin("", "lock");
+  },
+}) : null;
 
 setPane("library");
 window.setInterval(poll, 1800);

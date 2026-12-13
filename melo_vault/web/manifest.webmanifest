@@ -1,0 +1,12 @@
+{
+  "id": "/",
+  "name": "Melo Vault · 伴听",
+  "short_name": "Melo Vault",
+  "lang": "zh-Hans",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#182123",
+  "theme_color": "#182123",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

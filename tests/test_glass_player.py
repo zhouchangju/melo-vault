@@ -4,8 +4,9 @@ import os
 import tempfile
 import unittest
 import wave
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 from melo_vault import catalog, db, mixes, navidrome
@@ -19,6 +20,7 @@ class GlassPlayerTest(BrowserFixture):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         client = Upstream()
+        self.client = client
         data = io.BytesIO()
         with wave.open(data, "wb") as stream:
             stream.setparams((1, 1, 8000, 0, "NONE", "not compressed"))
@@ -38,6 +40,22 @@ class GlassPlayerTest(BrowserFixture):
             ])
             mixes.save(conn, "通勤", {"limit": 3})
         self.start_browser()
+
+    @contextmanager
+    def hold_audio(self):
+        started, release = Event(), Event()
+        stream = self.client.stream
+
+        def delayed(*args, **kwargs):
+            started.set()
+            release.wait(10)
+            return stream(*args, **kwargs)
+
+        with patch.object(self.client, "stream", delayed):
+            try:
+                yield started
+            finally:
+                release.set()
 
     def test_record_follows_local_audio_and_engraves_the_displayed_track(self):
         from playwright.sync_api import expect
@@ -89,12 +107,10 @@ class GlassPlayerTest(BrowserFixture):
 
         page.click("#catalog")
         first_art = art.evaluate(background)
-        held_audio = []
-        page.route("**/api/audio?**", lambda route: held_audio.append(route))
-        with page.expect_request("**/api/audio?**"):
+        with self.hold_audio() as started:
             wave.click()
-        expect(rotor).to_have_css("animation-play-state", "paused")
-        held_audio.pop().continue_()
+            self.assertTrue(started.wait(5))
+            expect(rotor).to_have_css("animation-play-state", "paused")
         self.playing(page)
         self.assertTrue(engraving.text_content().startswith("Ocean waves 海上 👩🏽‍🚀"))
         self.assertTrue(engraving.text_content().endswith("…"))
@@ -149,12 +165,10 @@ class GlassPlayerTest(BrowserFixture):
           requestAnimationFrame(() => requestAnimationFrame(() => resolve(getComputedStyle(node).transform)));
         })"""
         expect(rotor).to_have_css("animation-play-state", "paused")
-        held_audio = []
-        page.route("**/api/audio?**", lambda route: held_audio.append(route))
-        with page.expect_request("**/api/audio?**"):
+        with self.hold_audio() as started:
             page.click("#play-all")
-        expect(rotor).to_have_css("animation-play-state", "paused")
-        held_audio.pop().continue_()
+            self.assertTrue(started.wait(5))
+            expect(rotor).to_have_css("animation-play-state", "paused")
         self.playing(page)
         expect(rotor).to_have_css("animation-play-state", "running")
         self.assertNotEqual(rotor.evaluate(transform), rotor.evaluate(transform))
