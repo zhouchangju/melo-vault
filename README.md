@@ -54,7 +54,7 @@ melo stats
 
 没有 QQ 整理工具快照时跳过导入。导入只读快照文件，不需要 QQ 登录凭证。新设备请按[本机运行指南](docs/runtime.md)安装 Navidrome 并配置普通播放账号，再按[播放记录说明](docs/listening.md)安装插件。仅使用本地选歌时可以不安装这两个组件。
 
-要在这台 Mac 的 Codex 中使用选曲技能，从仓库根目录创建本地链接。已有同名技能时请先核实其来源。
+要在 Mac 的 Codex 中使用选曲技能，从仓库根目录创建本地链接。已有同名技能时请先核实其来源。
 
 ```sh
 mkdir -p "$HOME/.codex/skills"
@@ -127,3 +127,11 @@ MELO_TEST_NAVIDROME="$HOME/.melo-vault/runtime/bin/navidrome" python3.12 -m unit
 ```
 
 完整测试需要 ffmpeg 和已构建的插件。浏览器联测另需 Python Playwright、Chromium 和 WebKit。加上 `MELO_TEST_BROWSER=1` 运行，必要时通过 `MELO_CHROMIUM` 指定浏览器可执行文件。测试会创建隔离的临时服务、合成音频和账号，不会使用个人歌单。详见[接口说明](docs/integration.md)和[接力协议](docs/relay.md)。
+
+## 项目文档
+
+- [文档索引与架构概览](docs/README.md)
+- [变更日志 (CHANGELOG)](CHANGELOG.md)
+- [贡献指南 (CONTRIBUTING)](CONTRIBUTING.md)
+- [安全说明 (SECURITY)](SECURITY.md)
+- [AI 协作约定 (AGENTS)](AGENTS.md)
