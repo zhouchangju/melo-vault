@@ -3,6 +3,7 @@
 CLI integration calls register() and packages web/index.html, app.css and app.js.
 The listener password lives in HOME/listener.password, separate from Navidrome.
 The optional HOME/runtime/private.url supplies the Tailscale host and scheme.
+The optional HOME/runtime/public.url supplies one external HTTPS origin.
 """
 
 import hashlib
@@ -46,6 +47,10 @@ _PLAYABLE_LIMIT = 100
 _LOGIN_ATTEMPTS = 8
 _TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
 _TAILSCALE_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_PUBLIC_HTTPS_ORIGIN = re.compile(
+    rf"https://((?:{_DNS_LABEL}\.)+{_DNS_LABEL})(?::443)?/?", re.ASCII | re.IGNORECASE,
+)
 _BYTE_RANGE = re.compile(r"bytes=(\d{0,18})-(\d{0,18})", re.ASCII)
 _CONTENT_RANGE = re.compile(r"bytes (\d{1,18})-(\d{1,18})/(\d{1,18})", re.ASCII)
 _UNSATISFIED_RANGE = re.compile(r"bytes \*/\d{1,18}", re.ASCII)
@@ -65,13 +70,14 @@ def _file_version(info):
     return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns
 
 
-def _private_text(path, *, with_version=False):
+def _private_text(path, *, with_version=False, mode=None, strip=True):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())
         if (
             not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
             or info.st_nlink != 1 or info.st_mode & 0o077
+            or (mode is not None and stat.S_IMODE(info.st_mode) != mode)
         ):
             raise ValueError("接力配置必须是当前用户独占的私有普通文件")
         data = handle.read(4097)
@@ -80,7 +86,9 @@ def _private_text(path, *, with_version=False):
             raise ValueError("接力配置读取时已更改")
     if len(data) > 4096 or b"\0" in data:
         raise ValueError("接力配置内容无效")
-    value = data.decode("utf-8").strip()
+    value = data.decode("utf-8")
+    if strip:
+        value = value.strip()
     return (value, version) if with_version else value
 
 
@@ -117,6 +125,20 @@ def _private_origin(home, port):
     if origin.port == 443 and port != 443:
         raise ValueError("私网接力地址无效")
     return f"{host}:{port}", origin.scheme
+
+
+def _public_https_host(home):
+    try:
+        value = _private_text(home / "runtime" / "public.url", mode=0o600, strip=False)
+    except FileNotFoundError:
+        return None
+    match = _PUBLIC_HTTPS_ORIGIN.fullmatch(value.removesuffix("\n"))
+    if match:
+        hostname = match[1].lower()
+        suffix = hostname.rsplit(".", 1)[1]
+        if len(hostname) <= 253 and suffix != "localhost" and not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", suffix):
+            return hostname
+    raise ValueError("公开 HTTPS 接力地址无效")
 
 
 def _media_error():
@@ -221,6 +243,16 @@ class RelayServer(ThreadingHTTPServer):
         except (OSError, ValueError):
             self.server_close()
             raise ValueError("无法读取有效的私网接力地址") from None
+        try:
+            public = _public_https_host(self.home)
+            if public:
+                aliases = (public, f"{public}:443")
+                if any(self.hosts.get(authority) == "http" for authority in aliases):
+                    raise ValueError("公开 HTTPS 接力地址与现有 HTTP 地址冲突")
+                self.hosts.update(dict.fromkeys(aliases, "https"))
+        except (OSError, ValueError):
+            self.server_close()
+            raise ValueError("无法读取有效的公开 HTTPS 接力地址") from None
 
     def _client(self):
         try:
