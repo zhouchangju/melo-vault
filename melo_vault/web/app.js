@@ -781,8 +781,11 @@ function renderResults() {
   back.textContent = proposal.query?.nextView === "saved" && libraryProposal.query ? "返回上次选歌" : "返回曲库";
   byId("proposal-head").hidden = !preview;
   byId("result-title").textContent = proposal.title;
-  const mode = proposal.spec?.playable_only ? "仅从可播曲目选出" : "选出";
-  notice("result-count", preview ? `${mode} ${proposal.items.length} 首 · 可播 ${proposal.playable_count} 首` : "");
+  const count = proposal.items.length;
+  const summary = proposal.kind === "search"
+    ? `找到 ${proposal.total} 首${count < proposal.total ? ` · 显示前 ${count} 首` : ""}`
+    : `${proposal.spec?.playable_only ? "仅从可播曲目选出" : "选出"} ${count} 首`;
+  notice("result-count", preview ? `${summary} · 可播 ${proposal.playable_count} 首` : "");
   const rerank = byId("rerank");
   rerank.hidden = !(proposal.can_rerank || proposal.query?.originalSpec);
   const original = proposal.query?.originalSpec;
@@ -1158,7 +1161,7 @@ async function selectMix({ body, title, nextView, originalSpec }, successMessage
     notice("library-status");
     const data = await request("/api/mix", body);
     if (currentSession !== session || number !== selectionRequest) return;
-    const next = { title, ...data, query: {
+    const next = { title: data.kind === "search" ? "搜索结果" : title, ...data, query: {
       body: data.spec ? { spec: data.spec } : body,
       title, nextView, originalSpec,
     } };

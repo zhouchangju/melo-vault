@@ -353,6 +353,7 @@ class GlassPlayerTest(BrowserFixture):
             query.press("Enter")
         self.assertEqual(response.value.status, 422)
         expect(page.locator("#library-status")).to_be_visible()
+        expect(page.locator("#library-status")).to_have_text("没找到匹配的歌曲")
         query.evaluate("""input => {
             input.value = "";
             input.dispatchEvent(new InputEvent("input", { isComposing: true }));
@@ -361,6 +362,63 @@ class GlassPlayerTest(BrowserFixture):
         query.dispatch_event("compositionend")
         expect(page.locator("#library-status")).to_be_hidden()
         expect(query).to_be_focused()
+        self.assertFalse(self.errors)
+
+    def test_keyword_search_plays_a_later_recording_and_restores_page_on_clear(self):
+        from playwright.sync_api import expect
+
+        self.add_catalog_pages()
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, self.client.server_key, [
+                {"id": "999", "title": "我不是黄蓉", "artist": "王蓉", "duration": 90},
+            ])
+        page = self.page(self.chromium, tracks=100)
+        page.click("#page-next")
+        expect(page.locator("#page-count")).to_have_text("101–200 / 756")
+        query = page.locator("#request")
+        target = page.locator("#results .song").filter(has_text="我不是黄蓉")
+        expect(target).to_have_count(0)
+        query.fill("新曲")
+        query.press("Enter")
+        expect(page.locator("#result-count")).to_have_text("找到 655 首 · 显示前 100 首 · 可播 100 首")
+
+        query.fill("不是黄蓉 王蓉")
+        query.press("Enter")
+        expect(page.locator("#result-title")).to_have_text("搜索结果")
+        expect(page.locator("#results .result")).to_have_count(1)
+        for control in ("rerank", "reroll", "save-toggle"):
+            expect(page.locator(f"#{control}")).to_be_hidden()
+        target.click()
+        self.playing(page)
+        expect(page.locator("#now-title")).to_have_text("我不是黄蓉")
+        before = page.request.get(self.url + "api/state").json()
+
+        refreshed = page.request.get(self.url + "api/home").json()
+        page.route("**/api/sync", lambda route: route.fulfill(json=refreshed))
+        with page.expect_response(lambda response: response.url.endswith("/api/mix")
+                                  and response.request.post_data_json == {"text": "不是黄蓉 王蓉"}) as replay:
+            page.click("#sync")
+        self.assertTrue(replay.value.ok)
+        expect(page.locator("#sync")).to_be_enabled()
+        expect(page.locator("#result-title")).to_have_text("搜索结果")
+
+        query.clear()
+        expect(page.locator("#page-count")).to_have_text("101–200 / 756")
+        expect(page.locator("#results .result")).to_have_count(100)
+        after = page.request.get(self.url + "api/state").json()
+        self.assertEqual((before["epoch"], before["items"]), (after["epoch"], after["items"]))
+        self.assertFalse(page.locator("#audio").evaluate("audio => audio.paused"))
+
+        query.fill("来两首适合通勤的歌")
+        query.press("Enter")
+        expect(page.locator("#result-title")).to_have_text("为你选的歌")
+        expect(page.locator("#results .result")).to_have_count(2)
+        expect(page.locator("#reroll")).to_be_visible()
+        expect(page.locator("#save-toggle")).to_be_visible()
+        query.fill("来两首适合通勤的歌，必须没有鼓")
+        query.press("Enter")
+        expect(page.locator("#library-status")).to_have_text("无法生成歌单，请检查选歌条件或规则名称")
+        expect(page.locator("#results .result")).to_have_count(2)
         self.assertFalse(self.errors)
 
     def test_clearing_search_discards_pending_and_deferred_results(self):

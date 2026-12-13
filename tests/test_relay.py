@@ -508,6 +508,84 @@ class RelayTest(unittest.TestCase):
                 self.assertTrue(self.specs[-1]["playable_only"])
                 self.assertEqual(len(result["items"]), 2)
 
+    def test_keyword_search_ranks_scoped_recordings_with_and_terms(self):
+        token = self.login()
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, self.upstream.server_key, [
+                {"id": "main", "title": "我不是黄蓉", "artist": "王蓉", "album": "合辑"},
+                {"id": "live", "title": "我不是黄蓉（现场）", "artist": "王蓉"},
+                {"id": "other", "title": "快乐", "artist": "王蓉"},
+                {"id": "english", "title": "Hiding in the Blue", "album": "The Storm"},
+                {"id": "cross", "title": "Hiding", "album": "Blue"},
+                {"id": "miss", "title": "我不是黄蓉（缺失）", "artist": "王蓉", "missing": True},
+                {"id": "blue", "title": "Blue"},
+                {"id": "ambiguous", "title": "王蓉"},
+                {"id": "invalid", "title": "周末合辑必须没有鼓"},
+            ])
+            catalog.sync_tracks(conn, "other-server", [
+                {"id": "foreign", "title": "Another 黄蓉", "artist": "王蓉"},
+            ])
+            qq_file = self.home / "search-qq.json"
+            qq_file.write_text(json.dumps(snapshot("snap-search", when="2026-01-02T00:00:00Z", songs=[
+                song("linked", title="我不是黄蓉", artists=["王蓉"], album="合辑"),
+            ])))
+            catalog.import_qq(conn, qq_file)
+        upstream_calls = list(self.upstream.calls)
+        with patch.object(melo_vault, "mixes", mixes):
+            def request(phrase, **options):
+                return self.request("POST", "/api/mix", token=token, data={"text": phrase, **options})
+
+            for phrase in ("我不是", "不是黄蓉", "黄蓉", "我不是黄蓉 王蓉", "王蓉，黄蓉", "我不-是黄蓉"):
+                with self.subTest(phrase=phrase):
+                    status, _, result = request(phrase)
+                    self.assertEqual(status, 200, result)
+                    self.assertEqual(
+                        [row["nav_id"] for row in result["items"]], ["main", "live", "miss"],
+                    )
+                    self.assertEqual(result["items"][0]["key"], "qq:linked")
+                    self.assertEqual(
+                        {key: result[key] for key in ("kind", "spec", "scene", "playable_count", "can_rerank")},
+                        {"kind": "search", "spec": None, "scene": "", "playable_count": 2, "can_rerank": False},
+                    )
+            for phrase, expected in (
+                ("hiding blue", ["english", "cross"]),
+                ("ＨＩＤＩＮＧ，ＢＬＵＥ", ["english", "cross"]),
+                ("hiding storm", ["english"]),
+            ):
+                with self.subTest(phrase=phrase):
+                    status, _, result = request(phrase)
+                    self.assertEqual(status, 200, result)
+                    self.assertEqual([row["nav_id"] for row in result["items"]], expected)
+
+            status, _, result = request("黄蓉", limit=1, playable_only=True)
+            self.assertEqual(status, 200)
+            self.assertEqual((result["total"], result["playable_count"]), (2, 1))
+            self.assertEqual([row["nav_id"] for row in result["items"]], ["main"])
+            for phrase in ("Another 黄蓉", "，—", "hiding absent"):
+                with self.subTest(phrase=phrase):
+                    status, _, result = request(phrase)
+                    self.assertEqual((status, result["error"]), (422, "没找到匹配的歌曲"))
+
+            for phrase in (
+                "王蓉", "不要黄蓉", "只听可播放的歌，黄蓉", "来零首", "歌手「王蓉",
+                "从「未知歌单」选歌", "周末合辑必须没有", "歌手:黄蓉", "周末合辑, 只听没有鼓",
+            ):
+                with self.subTest(phrase=phrase):
+                    status, _, result = request(phrase)
+                    self.assertEqual(status, 422)
+                    self.assertNotEqual(result["error"], "没找到匹配的歌曲")
+
+            for phrase, field, value in (
+                ("我不是黄蓉", "titles", ["我不是黄蓉"]),
+                ("歌手「王蓉」，排除《我不是黄蓉（现场）》", "artists", ["王蓉"]),
+                ("来两首适合通勤的歌", "scene", "commute"),
+            ):
+                with self.subTest(phrase=phrase):
+                    status, _, result = request(phrase)
+                    self.assertEqual(status, 200, result)
+                    self.assertEqual(result["spec"][field], value)
+        self.assertEqual(self.upstream.calls, upstream_calls)
+
     def test_explicit_track_count_survives_page_default(self):
         token = self.login()
         with patch.object(melo_vault.mixes, "parse", return_value={"limit": 36}):

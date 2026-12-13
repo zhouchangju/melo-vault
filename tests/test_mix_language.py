@@ -71,6 +71,12 @@ class MixLanguageTest(unittest.TestCase):
         other = self.result("适合复习的歌，参考以前 IELTS 备考时的收藏")
         self.assertEqual(other["spec"]["prefer_history"], ["id:ielts"])
 
+    def test_casual_commute_phrase_keeps_the_scene_and_other_conditions(self):
+        casual = self.result("通勤时听点轻松的，来五首，不要伤感")
+        explicit = self.result("通勤，轻一点，来五首，不要伤感")
+        self.assertEqual(casual["spec"], explicit["spec"])
+        self.assertEqual(len(casual["items"]), 5)
+
     def test_singing_uses_collection_evidence(self):
         result = self.result("给我一些我自己可以唱的歌")
         self.assertEqual(result["spec"]["scene"], "singing")

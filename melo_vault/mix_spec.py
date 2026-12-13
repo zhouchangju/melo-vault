@@ -9,6 +9,10 @@ from dataclasses import asdict, dataclass, fields
 from . import catalog
 
 
+class UnrecognizedSearchText(ValueError):
+    """No mix rule or exact entity recognized in a plain text request."""
+
+
 def normalize(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
@@ -178,6 +182,14 @@ _NEGATIVE = r"(?:不要|别(?:太)?|排除|避开|拒绝|不含|去掉|跳过)"
 _NEGATED_CLAUSE = re.compile(rf"^(?:尽量\s*)?(?:{_NEGATIVE}|没放进|没加入|不在|不重复)")
 _NEGATION_JOIN = re.compile(r"\s*(?:的?(?:歌曲|歌单|音乐|歌)\s*)?(?:和|或|以及|、(?!\s*但))")
 _CONSTRAINT = re.compile(rf"^(?:(?:尽量|但是?)\s*)?(?:{_NEGATIVE}|必须|只能|只要|不在)")
+_RULE_SYNTAX = re.compile(
+    r'[「」『』《》“”"]'
+    r"|(?:不要|别太|排除|避开|拒绝|不含|去掉|跳过|没放进|没加入|不重复|"
+    r"必须|只能|只要|只听|只选|只看|只播放|尽量)"
+    r"|(?:^|[\s,。！？?、;])(?:我想听|想听|帮我|给我|播放|推荐|来点|来些|"
+    r"适合|参考|优先|不在)"
+    r"|(?:^|[\s,。！？?、;])(?:歌手|歌名|专辑|流派|风格|标签|分类|歌单)(?=\s|[:=]|$)"
+)
 _CONNECTORS = re.compile(
     r"(?:(?:帮我|给我|生成(?:一个|一张)?|我想听|想听|播放|来点|来些|来|推荐|"
     r"挑出|选出|找出|选歌|挑|选|找|一些|一份|的歌单|的音乐|的歌|的|歌单|歌曲|音乐|歌|"
@@ -326,6 +338,13 @@ def parse(conn, text: str, *, tracks=None) -> dict:
             scope = default_scope
         append_playlist(operation, scope, reference)
 
+    def relaxed_commute(_match):
+        assign("scene", "commute")
+        assign("prefer_steady", True)
+
+    consume(r"^通勤(?:时|的时候)?(?:想)?听(?:一?点|些)轻松的(?:歌曲|音乐|歌)?(?=\s*(?:$|[,，。！？?、；;]))",
+            relaxed_commute)
+
     def relax_request(match):
         assign("scene", "relax")
         count = match["count"]
@@ -465,7 +484,10 @@ def parse(conn, text: str, *, tracks=None) -> dict:
                 else:
                     append(field, name)
                 return finish()
-    raise ValueError("选歌请求含未识别的条件，请改写或用 --spec 提交明确规则")
+    message = "选歌请求含未识别的条件，请改写或用 --spec 提交明确规则"
+    if spec or _RULE_SYNTAX.search(original) or any(_CONSTRAINT.match(clause) for clause in clauses):
+        raise ValueError(message)
+    raise UnrecognizedSearchText(message)
 
 
 def _catalog_entity(tracks, index, name, *, tracks_requested=False):

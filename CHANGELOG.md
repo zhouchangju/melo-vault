@@ -4,6 +4,12 @@ All notable changes to Melo Vault are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Version `0.x` indicates pre-1.0 development; CLI flags, local tables, and HTTP payloads may evolve before `1.0.0`.
 
+## [Unreleased]
+
+### Added
+
+- The companion search box now finds partial song titles, artist names and albums across the signed-in library. Combine terms with spaces, or enter a smart request to generate a mix.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added

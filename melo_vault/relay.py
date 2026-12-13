@@ -15,6 +15,7 @@ import secrets
 import sqlite3
 import stat
 import time
+import unicodedata
 from collections import deque
 from contextlib import closing
 from datetime import UTC, datetime
@@ -26,7 +27,13 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from . import audio_index, catalog, db, lyrics, relay_state
-from .mix_spec import NO_RECORDING_YEARS, MixSpec, require_text
+from .mix_spec import (
+    NO_RECORDING_YEARS,
+    MixSpec,
+    UnrecognizedSearchText,
+    normalize,
+    require_text,
+)
 from .mixes import _resolve_playlists
 from .nav_transport import NavidromeError
 from .relay_state import RequestError, boolean, integer, text
@@ -66,6 +73,44 @@ def _resolved_mix_spec(conn, raw):
     if not spec["seed"] and spec["mode"] in {"discover", "old", "random"}:
         spec["seed"] = datetime.now(UTC).date().isoformat()
     return spec
+
+
+def _search_terms(value):
+    return "".join(
+        "" if char in "'’" else " " if unicodedata.category(char).startswith("P") else char
+        for char in normalize(value)
+    ).split()
+
+
+def _search_mix(phrase, rows, limit, playable_only):
+    terms = _search_terms(phrase)
+    if not terms:
+        raise RequestError(422, "没找到匹配的歌曲")
+    needle = "".join(terms)
+    matches = []
+    for row in rows.values():
+        if playable_only and not row["playable"]:
+            continue
+        fields = tuple("".join(_search_terms(field)) for field in (
+            row["title"], *row["artists"], row["album"],
+        ))
+        title = fields[0]
+        if not all(any(term in field for field in fields) for term in terms):
+            continue
+        rank = (
+            not row["playable"], title != needle, needle not in title,
+            not all(term in title for term in terms), len(title), row["key"],
+        )
+        matches.append((rank, row))
+    if not matches:
+        raise RequestError(422, "没找到匹配的歌曲")
+    matches.sort(key=lambda match: match[0])
+    items = [row for _, row in matches[:limit]]
+    return {
+        "kind": "search", "spec": None, "scene": "", "items": items, "warnings": [],
+        "total": len(matches), "playable_count": sum(row["playable"] for row in items),
+        "can_rerank": False,
+    }
 
 
 def _file_version(info):
@@ -545,7 +590,11 @@ class RelayHandler(BaseHTTPRequestHandler):
 
         try:
             if "text" in body:
-                raw = mixes.parse(conn, text(body, "text", 500), tracks=tracks)
+                phrase = text(body, "text", 500)
+                try:
+                    raw = mixes.parse(conn, phrase, tracks=tracks)
+                except UnrecognizedSearchText:
+                    return _search_mix(phrase, rows, limit, playable_only)
             elif "name" in body:
                 raw = mixes.load(conn, text(body, "name", 120))
             else:

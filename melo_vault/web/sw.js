@@ -1,6 +1,6 @@
 "use strict";
 
-const shellCache = "melo-shell-v4";
+const shellCache = "melo-shell-v5";
 const shellPaths = ["/", "/app.css", "/app.js", "/offline.js", "/lyrics.js", "/manifest.webmanifest", "/icon.svg"];
 const originalsPrefix = "/.melo-offline/";
 const lyricsPrefix = "/.melo-lyrics/";
