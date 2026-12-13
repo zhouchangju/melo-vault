@@ -1,5 +1,129 @@
 "use strict";
 
+let iphoneDecoderReady = Promise.resolve();
+
+async function iphonePlaybackBlob(bytes, mime, duration, signal) {
+  function checkAbort() {
+    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
+  const original = () => new Blob([bytes], { type: mime || "" });
+  checkAbort();
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent)
+    || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  if (!ios || !window.OfflineAudioContext || bytes.length > 16 * 1024 ** 2
+      || !/^(audio\/(mpeg|mp3)|application\/octet-stream)$/i.test(mime?.split(";")[0].trim())
+      || !Number.isFinite(duration) || duration <= 0 || duration > 600) return original();
+
+  // Count Layer III frames before decoding. A small low-bitrate file can expand
+  // well beyond the PCM budget even if the catalog duration looks reasonable.
+  const pcmLimit = 112 * 1024 ** 2;
+  const catalogRounding = 1;
+  const mp3Padding = 0.25;
+  const plausible = seconds => Math.abs(seconds - duration) <= Math.min(duration / 2, catalogRounding + mp3Padding);
+  let start = 0;
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    if (bytes.length < 10 || bytes[3] < 2 || bytes[3] > 4) return original();
+    for (let i = 6; i < 10; i++) {
+      if (bytes[i] & 0x80) return original();
+      start = start * 128 + bytes[i];
+    }
+    start += 10 + (bytes[3] === 4 && (bytes[5] & 0x10) ? 10 : 0);
+  }
+  if (start + 4 > bytes.length) return original();
+  const version = (bytes[start + 1] >> 3) & 3;
+  const rateIndex = (bytes[start + 2] >> 2) & 3;
+  if (version === 1 || rateIndex === 3) return original();
+  const divisor = { 3: 1, 2: 2, 0: 4 }[version]; // MPEG-1, MPEG-2, MPEG-2.5
+  const rate = [44100, 48000, 32000][rateIndex] / divisor;
+  const samples = version === 3 ? 1152 : 576;
+  const bitrates = version === 3
+    ? [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+    : [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+  let end = start;
+  let frames = 0;
+  while (end + 4 <= bytes.length) {
+    const header = bytes[end + 2];
+    const bitrate = bitrates[header >> 4];
+    if (bytes[end] !== 0xff || (bytes[end + 1] & 0xfe) !== (0xe2 | version << 3)
+        || ((header >> 2) & 3) !== rateIndex || !bitrate) break;
+    const length = Math.floor(samples * bitrate * 1000 / (8 * rate)) + ((header >> 1) & 1);
+    end = Math.min(end + length, bytes.length);
+    frames++;
+    if (frames * samples * 2 * 4 > pcmLimit) return original();
+  }
+  const frameDuration = frames * samples / rate;
+  if (frames < 2 || !plausible(frameDuration)) return original();
+
+  try {
+    // Native decoding cannot be stopped. Let the caller leave immediately on abort.
+    const decoded = await new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      const pending = iphoneDecoderReady.then(() => {
+        checkAbort();
+        return new OfflineAudioContext(2, 1, rate).decodeAudioData(bytes.slice(start, end).buffer);
+      });
+      iphoneDecoderReady = pending.then(() => {}, () => {});
+      signal?.addEventListener("abort", abort, { once: true });
+      pending.then(resolve, reject).finally(() => signal?.removeEventListener("abort", abort));
+    });
+    checkAbort();
+    const channels = decoded.numberOfChannels;
+    const size = decoded.length * channels * 4;
+    if ((channels !== 1 && channels !== 2) || decoded.sampleRate !== rate
+        || size > pcmLimit || !plausible(decoded.duration)
+        || Math.abs(decoded.duration - frameDuration) > mp3Padding) return original();
+
+    // IEEE float WAV keeps Web Audio's samples, including peaks above 0 dBFS.
+    const header = new DataView(new ArrayBuffer(58));
+    const tag = (offset, name) => {
+      for (let i = 0; i < name.length; i++) header.setUint8(offset + i, name.charCodeAt(i));
+    };
+    tag(0, "RIFF");
+    header.setUint32(4, size + header.byteLength - 8, true);
+    tag(8, "WAVEfmt ");
+    header.setUint32(16, 18, true);
+    header.setUint16(20, 3, true);
+    header.setUint16(22, channels, true);
+    header.setUint32(24, rate, true);
+    header.setUint32(28, rate * channels * 4, true);
+    header.setUint16(32, channels * 4, true);
+    header.setUint16(34, 32, true);
+    tag(38, "fact");
+    header.setUint32(42, 4, true);
+    header.setUint32(46, decoded.length, true);
+    tag(50, "data");
+    header.setUint32(54, size, true);
+
+    const parts = [header];
+    const left = decoded.getChannelData(0);
+    const right = channels === 2 && decoded.getChannelData(1);
+    const blockFrames = 128 * 1024;
+    const block = new Float32Array(blockFrames * channels);
+    let lastYield = performance.now();
+    for (let offset = 0; offset < decoded.length; offset += blockFrames) {
+      const count = Math.min(blockFrames, decoded.length - offset);
+      if (right) {
+        for (let i = 0; i < count; i++) {
+          block[2 * i] = left[offset + i];
+          block[2 * i + 1] = right[offset + i];
+        }
+      } else {
+        block.set(left.subarray(offset, offset + count));
+      }
+      parts.push(new Blob([block.subarray(0, count * channels)]));
+      if (performance.now() - lastYield >= 8) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        checkAbort();
+        lastYield = performance.now();
+      }
+    }
+    return new Blob(parts, { type: "audio/wav" });
+  } catch {
+    checkAbort();
+    return original();
+  }
+}
+
 function createMeloOffline({ audio, prepareMedia, stopAudio, getTargets, refreshPlayer, returnToLogin }) {
   if (!window.isSecureContext || !navigator.serviceWorker || !window.indexedDB) return null;
 

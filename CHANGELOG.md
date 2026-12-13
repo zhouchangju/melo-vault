@@ -10,6 +10,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - The companion search box now finds partial song titles, artist names and albums across the signed-in library. Combine terms with spaces, or enter a smart request to generate a mix.
 
+### Fixed
+
+- The player retries the same recording after a premature end. It keeps the verified audio ready if the browser requires a tap and cancels stale playback attempts on handoff.
+- Compatible iPhones and iPads can recover MP3 playback using temporary PCM audio decoded on the device. Cached files keep their original quality.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added

@@ -829,7 +829,7 @@ function recordingId(item) {
 
 function renderResultControls() {
   const current = recordingId(track());
-  const playing = isPlaying();
+  const playing = isPlaying() || media?.phase === "recovering";
   const blocked = !!pending || !stateAvailable;
   const controls = JSON.stringify([current, playing, blocked]);
   if (resultControls === controls) return;
@@ -1334,7 +1334,7 @@ function readPosition() {
 }
 
 function isPlaying() {
-  return owns() && !pageHidden && !audio.paused && !audio.ended && !audio.muted;
+  return owns() && !pageHidden && media?.phase !== "recovering" && !audio.paused && !audio.ended && !audio.muted;
 }
 
 function renderTimeline() {
@@ -1381,7 +1381,7 @@ function renderQueue() {
     queueControls = null;
   }
   const blocked = !owns() || !!pending;
-  const playing = isPlaying();
+  const playing = isPlaying() || media?.phase === "recovering";
   const controls = JSON.stringify([state.index, playing, blocked]);
   if (queueControls === controls) return;
   queueControls = controls;
@@ -1474,19 +1474,20 @@ function renderPlayer() {
       { opacity: .35, transform: "translateY(4px)" }, { opacity: 1, transform: "none" },
     ], 190);
   }
-  const status = busy ? "正在切换…" : (local ? playing : state.playing) ? "正在播放" : "已暂停";
+  const preparing = media?.phase === "recovering";
+  const status = preparing ? "正在准备播放…" : busy ? "正在切换…" : (local ? playing : state.playing) ? "正在播放" : "已暂停";
   notice("now-status", item ? status : display ? "可播放" : "");
   byId("timeline").hidden = !display;
   byId("transport").hidden = remote || !display;
   byId("heart").hidden = !display;
   byId("relay").hidden = !remote;
   const play = byId("play");
-  const label = playing ? "暂停" : "播放";
+  const label = preparing ? "取消准备" : playing ? "暂停" : "播放";
   if (play.getAttribute("aria-label") !== label) {
     play.title = label;
     play.setAttribute("aria-label", label);
   }
-  const playIcon = playing ? "#icon-pause" : "#icon-play";
+  const playIcon = playing || preparing ? "#icon-pause" : "#icon-play";
   const playUse = play.querySelector("use");
   const iconChanged = playUse.getAttribute("href") !== playIcon;
   if (iconChanged) playUse.setAttribute("href", playIcon);
@@ -1495,10 +1496,11 @@ function renderPlayer() {
       { opacity: .4, transform: "scale(.86)" }, { opacity: 1, transform: "none" },
     ], 160);
   }
-  play.disabled = busy || media?.phase === "recovering" || !stateAvailable || !display || (!!item && !local);
+  play.disabled = busy || !stateAvailable || !display || (!!item && !local);
   for (const id of ["prev", "next", "repeat", "shuffle"]) {
     byId(id).disabled = busy || !local || !item;
   }
+  byId("shuffle").disabled ||= preparing;
   byId("next").disabled ||= state.index === state.items.length - 1 && state.repeat !== "all";
   const repeat = byId("repeat");
   repeat.title = repeats[state.repeat];
@@ -1521,7 +1523,8 @@ function renderPlayer() {
 
 function renderOfflinePlayer() {
   const item = offline.local.item;
-  const playing = !!item && !audio.paused && !audio.ended;
+  const preparing = media?.phase === "recovering";
+  const playing = !!item && !preparing && !audio.paused && !audio.ended;
   const player = byId("player");
   const index = offline.tracks.findIndex((entry) => entry.sha256 === item?.sha256);
   player.dataset.ready = true;
@@ -1534,15 +1537,15 @@ function renderOfflinePlayer() {
   byId("now-title").textContent = item?.title || "选择本机歌曲";
   byId("now-title").title = item?.title || "";
   notice("now-artists", item?.artists.join("、"));
-  notice("now-status", playing ? "正在离线播放" : "");
+  notice("now-status", preparing ? "正在准备播放…" : playing ? "正在离线播放" : "");
   for (const id of ["heart", "relay", "shuffle", "repeat"]) byId(id).hidden = true;
   byId("transport").hidden = false;
   byId("timeline").hidden = !item;
   const play = byId("play");
-  play.disabled = media?.phase === "recovering" || !offline.tracks.length;
-  play.title = playing ? "暂停" : "播放";
+  play.disabled = !offline.tracks.length;
+  play.title = preparing ? "取消准备" : playing ? "暂停" : "播放";
   play.setAttribute("aria-label", play.title);
-  play.querySelector("use").setAttribute("href", playing ? "#icon-pause" : "#icon-play");
+  play.querySelector("use").setAttribute("href", playing || preparing ? "#icon-pause" : "#icon-play");
   byId("prev").disabled = index <= 0;
   byId("next").disabled = index < 0 || index >= offline.tracks.length - 1;
   renderOfflineTimeline();
@@ -1650,7 +1653,7 @@ async function poll() {
     return;
   }
   if (offline?.local && !pageHidden && navigator.onLine && Date.now() >= nextReconnect) {
-    if (!audio.paused && !audio.ended) return;
+    if (media?.phase === "recovering" || media?.phase === "retry" || (!audio.paused && !audio.ended)) return;
     nextReconnect = Date.now() + 15_000;
     await connect();
     return;
@@ -1775,72 +1778,83 @@ function prepareMedia(item) {
   return media;
 }
 
-function startPlayback(item) {
-  const token = prepareMedia(item);
-  audio.muted = true;
-  let cancel = () => {};
-  token.cancel = () => cancel();
-  // Keep the track muted until the seek finishes.
-  token.started = new Promise((resolve) => {
-    const timer = window.setTimeout(() => resolve(false), 10_000);
-    const finish = (ok) => {
-      window.clearTimeout(timer);
-      resolve(ok);
-    };
-    audio.play().then(() => finish(true), () => finish(false));
-  });
-  token.waitFor = (events, ready, perform) => new Promise((resolve) => {
-    const finish = (ok) => {
-      window.clearTimeout(timer);
-      for (const name of events) audio.removeEventListener(name, check);
-      audio.removeEventListener("error", fail);
-      cancel = () => {};
-      resolve(ok);
-    };
-    const check = () => { if (ready()) finish(true); };
-    const fail = () => finish(false);
-    const timer = window.setTimeout(fail, 8000);
-    cancel = fail;
-    for (const name of events) audio.addEventListener(name, check);
-    audio.addEventListener("error", fail);
-    try {
-      perform?.();
-      check();
-    } catch {
-      fail();
-    }
-  });
-  return token;
-}
-
 function setPosition(ms) {
   const duration = Number.isFinite(audio.duration) ? audio.duration : Infinity;
   const time = Math.min(duration, Math.max(0, ms / 1000));
-  if (media) media.seekedToEnd = media.phase !== "arming" && duration > 0 && time === duration;
+  if (media) {
+    media.seekedToEnd = media.phase === "active" && duration > 0 && time === duration;
+    if (media.phase === "retry" && offline?.local) media.position = Math.round(time * 1000);
+  }
   audio.currentTime = time;
 }
 
-async function finishPlayback(token, position) {
-  if (!token || media !== token || !owns() || pageHidden || token.key !== track()?.key) return false;
+async function startPlayback(token, position) {
   positionTarget = { ms: position };
-  let ready = !token.failed && await token.waitFor(["loadedmetadata"], () => audio.readyState >= 1);
-  if (media !== token || !owns()) return false;
-  if (ready && !audio.ended && (position || token.resume)) {
-    ready = await token.waitFor(["seeked"], () => !audio.seeking, () => setPosition(position));
+  let needSeek = position > 0 || (token.resume && audio.currentTime > 0);
+  if (audio.readyState >= 1 && !audio.seeking && Math.round(audio.currentTime * 1000) === position) {
+    needSeek = false;
   }
-  if (media !== token || !owns()) return false;
+  audio.muted = needSeek;
+  token.started = new Promise((resolve) => {
+    let settled = false;
+    let played = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      audio.removeEventListener("loadedmetadata", check);
+      audio.removeEventListener("seeked", check);
+      audio.removeEventListener("ended", check);
+      audio.removeEventListener("error", fail);
+      resolve(ok);
+    };
+    const fail = () => finish(false);
+    const check = (event) => {
+      if (settled) return;
+      if (audio.ended && (audio.readyState >= 1 || event?.type === "ended")) return finish(true);
+      if (audio.readyState < 1) return;
+      if (needSeek) {
+        needSeek = false;
+        try { setPosition(position); } catch { return fail(); }
+      }
+      if (played && !audio.seeking) finish(!audio.paused);
+    };
+    const timer = window.setTimeout(fail, 10_000);
+    token.cancel = fail;
+    audio.addEventListener("loadedmetadata", check);
+    audio.addEventListener("seeked", check);
+    audio.addEventListener("ended", check);
+    audio.addEventListener("error", fail);
+    audio.play().then(() => {
+      played = true;
+      check();
+    }, (error) => {
+      if (settled) return;
+      if (audio.ended && audio.readyState >= 1) return finish(true);
+      finish(error.name === "NotAllowedError" ? "blocked" : false);
+    });
+    check();
+  });
+  const started = await token.started;
+  if (media !== token || pageHidden) return false;
   positionTarget = null;
-  const started = ready && !token.failed && !audio.ended && await token.started;
-  if (media !== token || !owns() || pageHidden || (!started && !audio.ended)) return false;
+  if (started === "blocked" && token.blobURL) {
+    audio.pause();
+    audio.muted = false;
+    token.phase = "retry";
+    notice("player-status", "原件已就绪，点播放继续。");
+    return "blocked";
+  }
+  if (started !== true) return false;
   token.phase = "active";
   audio.muted = false;
   lyrics?.refresh();
-  return !audio.paused || audio.ended;
+  return true;
 }
 
-function playFailure() {
+function playFailure(message = "这首歌暂时播不出来。可以点播放重试，或切到下一首。") {
   stopLocal(true);
-  notice("player-status", "这首歌暂时播不出来。可以点播放重试，或切到下一首。");
+  notice("player-status", message);
 }
 
 async function localPlay(index, position = 0) {
@@ -1849,15 +1863,15 @@ async function localPlay(index, position = 0) {
   const task = { remote: false };
   pending = task;
   state = { ...state, index, position_ms: position };
-  const token = startPlayback(track());
+  const token = prepareMedia(track());
   notice("player-status");
   renderPlayer();
-  const ok = await finishPlayback(token, position);
+  const ok = await startPlayback(token, position);
   if (pending !== task) return;
   pending = null;
   if (owns() && epoch === state.epoch && !pageHidden) {
     if (!ok) playFailure();
-    else if (audio.ended) return finishTrack();
+    else if (ok === true && audio.ended) return finishTrack();
     renderPlayer();
     report();
   } else {
@@ -1898,7 +1912,7 @@ async function remotePlay(action, fields) {
     if (pageHidden) {
       stopLocal();
       saveOnExit();
-    } else if (!await finishPlayback(startPlayback(track()), snapshot.position_ms)
+    } else if (await startPlayback(prepareMedia(track()), snapshot.position_ms) !== true
       && owns() && state.epoch === snapshot.epoch && !pageHidden) {
       playFailure();
     }
@@ -1950,7 +1964,10 @@ function playProposal(proposedIndex, items = proposal.items) {
 
 function pause() {
   if (!offline?.local && (!owns() || pending)) return;
-  if (media?.phase === "recovering") playFailure();
+  if (media?.phase === "recovering") {
+    stopLocal(true);
+    notice("player-status", "已取消准备，点播放重试。");
+  }
   audio.pause();
   renderPlayer();
   report();
@@ -1985,6 +2002,8 @@ function seekTo(ms) {
 }
 
 function togglePlayback() {
+  if (media?.phase === "recovering") return pause();
+  if (media?.phase === "retry") return playOriginal(media);
   if (offline?.local) return offline.toggle();
   if (pending || !stateAvailable) return;
   if (!track()) {
@@ -2069,8 +2088,12 @@ byId("seek").addEventListener("blur", () => {
 
 for (const name of ["timeupdate", "durationchange"]) {
   audio.addEventListener(name, () => {
-    if (offline?.local) renderOfflineTimeline();
-    else if (signedIn && !pending) {
+    if (offline?.local) {
+      if (media?.phase === "active" && !audio.paused && !audio.ended && !audio.seeking) {
+        media.lastMs = Math.round(audio.currentTime * 1000);
+      }
+      renderOfflineTimeline();
+    } else if (signedIn && !pending) {
       if (owns() && media?.phase === "active" && isPlaying() && !audio.seeking) media.lastMs = readPosition();
       renderTimeline();
     }
@@ -2083,6 +2106,7 @@ audio.addEventListener("waiting", () => {
 for (const event of ["seeking", "seeked", "volumechange"]) audio.addEventListener(event, renderDiscSpin);
 audio.addEventListener("playing", () => {
   if (offline?.local) {
+    if (media?.phase === "recovering" || media?.phase === "retry") return;
     if (media && !audio.paused && !audio.ended) media.phase = "active";
     notice("player-status");
     renderOfflinePlayer();
@@ -2112,22 +2136,31 @@ function credibleEnd(item) {
   const { currentTime, duration } = audio;
   if (!Number.isFinite(currentTime) || !Number.isFinite(duration) || currentTime <= 0 || duration <= 0) return false;
   const expected = item.duration || 0;
-  if (!expected && duration * 1000 < minimumUnverifiedMs && !media.blobURL) return false;
+  if (!expected && duration * 1000 < minimumUnverifiedMs) return false;
   const tolerance = Math.min(expected / 2, Math.max(1, expected * 0.1));
   return Math.abs(duration - currentTime) <= Math.min(1, duration * 0.1) && duration >= expected - tolerance;
 }
 
-async function verifiedOriginal(item, source, signal) {
-  const options = { cache: "no-store", signal };
+async function verifiedOriginal(item, source, signal, progress) {
+  async function download(url) {
+    const response = await fetch(url, { cache: "no-store", credentials: "same-origin", signal });
+    signal.throwIfAborted();
+    if (response.status === 401) {
+      showLogin("伴听会话已结束，请重新登录。");
+      throw new Error();
+    }
+    progress(0);
+    return response;
+  }
   if (!offline?.local) {
-    const response = await fetch("/api/cache-index", options);
+    const response = await download("/api/cache-index");
     if (!response.ok) throw new Error();
     const index = await response.json();
     item = index.items.find(entry => entry.key === item.key && entry.nav_id === item.nav_id && entry.playable);
   }
   if (!Number.isSafeInteger(item?.size) || item.size <= 0 || item.size > 64 * 1024 ** 2
       || !/^[0-9a-f]{64}$/.test(item.sha256)) throw new Error();
-  const response = await fetch(source, options);
+  const response = await download(source);
   const length = response.headers.get("Content-Length");
   if (response.status !== 200 || !response.body || (length && Number(length) !== item.size)) throw new Error();
   const reader = response.body.getReader();
@@ -2139,60 +2172,102 @@ async function verifiedOriginal(item, source, signal) {
     if (offset + value.byteLength > item.size) throw new Error();
     bytes.set(value, offset);
     offset += value.byteLength;
+    if (value.byteLength) progress(Math.floor(offset * 100 / item.size));
   }
   if (offset !== item.size) throw new Error();
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   if (Array.from(digest, b => b.toString(16).padStart(2, "0")).join("") !== item.sha256) throw new Error();
-  return new Blob([bytes], { type: response.headers.get("Content-Type") || "" });
+  signal.throwIfAborted();
+  const mime = response.headers.get("Content-Type") || "";
+  const blob = typeof iphonePlaybackBlob === "function"
+    ? await iphonePlaybackBlob(bytes, mime, item.duration, signal)
+    : new Blob([bytes], { type: mime });
+  signal.throwIfAborted();
+  return blob;
+}
+
+async function playOriginal(token, fromControls = false) {
+  if (media !== token || pending || pageHidden || (document.hidden && !fromControls)) return;
+  const item = offline?.local ? offline.local.item : track();
+  if ((!offline?.local && !owns()) || item?.key !== token.key) return;
+  token.phase = "recovering";
+  const position = offline?.local ? token.position : state.position_ms;
+  const started = startPlayback(token, position);
+  notice("player-status", "原件已校验，正在播放…");
+  renderPlayer();
+  const result = await started;
+  if (media !== token) return;
+  if (!result) {
+    playFailure("这台设备无法播放已校验的原件。请切到下一首，或换一台设备播放。");
+  } else if (result === true) {
+    notice("player-status");
+    if (audio.ended) return finishTrack();
+  }
+  renderPlayer();
+  report();
 }
 
 async function recoverTrack(item, token) {
-  if (!offline?.local) {
-    const elapsed = Math.max(readPosition(), token.lastMs || 0);
-    if (elapsed >= minimumUnverifiedMs && elapsed > state.position_ms) {
-      state = { ...state, position_ms: elapsed };
-    }
+  const current = Number.isFinite(audio.currentTime) ? Math.round(audio.currentTime * 1000) : 0;
+  const elapsed = Math.max(current, token.lastMs || 0);
+  token.position = elapsed >= minimumUnverifiedMs ? elapsed : 0;
+  if (!offline?.local && token.position > state.position_ms) {
+    state = { ...state, position_ms: token.position };
   }
   if (token.blobURL) {
-    playFailure();
+    playFailure("原件播放仍提前结束。请切到下一首，或换一台设备播放。");
     renderPlayer();
     report();
     return;
   }
   token.phase = "recovering";
+  token.resume = false;
+  if (document.hidden) return pause();
   const controller = new AbortController();
   token.cancel = () => controller.abort();
-  const timeout = setTimeout(token.cancel, 60_000);
+  let timeout;
+  const progress = (percent) => {
+    controller.signal.throwIfAborted();
+    clearTimeout(timeout);
+    timeout = setTimeout(() => {
+      if (media !== token) return;
+      playFailure("准备原件超时。请检查网络后点播放重试，或切到下一首。");
+      renderPlayer();
+    }, 15_000);
+    const message = percent === 100 ? "正在准备兼容播放…" : `正在校验音频 ${percent}% · 完成后自动续播`;
+    const status = byId("player-status");
+    if (status.hidden || percent === 100) notice("player-status", message);
+    else if (status.textContent !== message) status.textContent = message;
+  };
   audio.pause();
   audio.removeAttribute("src");
   audio.load();
-  notice("player-status", "播放提前结束，正在校验原件…");
+  progress(0);
   renderPlayer();
   report();
   try {
-    const blob = await verifiedOriginal(item, token.source, controller.signal);
+    const blob = await verifiedOriginal(item, token.source, controller.signal, progress);
     if (media !== token) return;
-    if (controller.signal.aborted) throw new Error();
+    controller.signal.throwIfAborted();
     token.blobURL = URL.createObjectURL(blob);
-    token.phase = "retry";
     audio.src = token.blobURL;
-    renderPlayer();
-    notice("player-status", "原件已就绪，点播放重试，或切到下一首。");
   } catch {
     if (media === token) {
       playFailure();
       renderPlayer();
     }
+    return;
   } finally {
     clearTimeout(timeout);
     controller.abort();
   }
+  return playOriginal(token);
 }
 
 async function finishTrack() {
   const local = offline?.local;
   const item = local ? local.item : track();
-  const awaitingOfflinePlay = local && (media?.phase === "arming" || media?.phase === "retry");
+  const awaitingOfflinePlay = local && media?.phase === "arming";
   if ((!local && (!owns() || pending)) || pageHidden || (!awaitingOfflinePlay && media?.phase !== "active")
       || !item || media.key !== item.key || !audio.ended) return;
   media.phase = "ended";
@@ -2234,6 +2309,7 @@ audio.addEventListener("ended", () => {
   finishTrack();
 });
 audio.addEventListener("error", () => {
+  if (media?.phase === "recovering") return;
   if (offline?.local) {
     if (audio.error && media?.blobURL) playFailure();
     else if (audio.error) notice("player-status", "这台设备无法播放此原件。");
@@ -2242,7 +2318,6 @@ audio.addEventListener("error", () => {
   }
   renderDiscSpin();
   if (!media || !audio.error) return;
-  media.failed = true;
   if (!pending && owns()) {
     state = { ...state, position_ms: readPosition() };
     playFailure();
@@ -2263,7 +2338,7 @@ window.addEventListener("pagehide", () => {
   pageHidden = true;
   reportPending = null;
   saveOnExit();
-  if (media?.phase === "recovering") playFailure();
+  if (media?.phase === "recovering") pause();
   audio.pause();
   renderDiscSpin();
   lyrics?.refresh();
@@ -2283,11 +2358,19 @@ window.addEventListener("online", () => {
   nextOfflineAttempt = 0;
   poll();
 });
-document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) poll();
+  else if (media?.phase === "recovering") pause();
+});
 
 if ("mediaSession" in navigator) {
   const handlers = {
-    play: () => offline?.local ? (audio.paused && offline.toggle()) : localPlay(state.index, audio.ended ? 0 : readPosition()),
+    play: () => {
+      if (media?.phase === "recovering") return;
+      if (media?.phase === "retry") return playOriginal(media, true);
+      if (offline?.local) return audio.paused && offline.toggle();
+      localPlay(state.index, audio.ended ? 0 : readPosition());
+    },
     pause,
     previoustrack: () => offline?.local ? offline.move(-1) : previous(),
     nexttrack: () => offline?.local ? offline.move(1) : move(state.index + 1),
