@@ -2,6 +2,7 @@
 """Add original music to the private Linux library over SSH."""
 
 import argparse
+import codecs
 import fcntl
 import grp
 import hashlib
@@ -26,6 +27,7 @@ CHUNK_SIZE = 1024**2
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 AUDIO = {".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac", ".alac"}
+LYRICS = {".ttml", ".elrc", ".lrc"}
 IMAGES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif"}
 COVER_NAMES = {"cover", "folder", "front", "back", "album", "albumart", "artwork"}
 SSH_TARGET = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_:\[][A-Za-z0-9_.:\[\]-]*")
@@ -40,7 +42,7 @@ def is_asset(name):
     stem, suffix = os.path.splitext(name)
     if name.startswith("._"):
         return False
-    return suffix.lower() in AUDIO or (
+    return suffix.lower() in AUDIO | LYRICS or (
         suffix.lower() in IMAGES and stem.lower() in COVER_NAMES
     )
 
@@ -102,6 +104,8 @@ def regular_file(parent, name):
 
 
 def local_assets(fd, prefix=""):
+    audio_stems = set()
+    sidecars = []
     for name in sorted(os.listdir(fd)):
         path = prefix + name
         mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
@@ -111,6 +115,18 @@ def local_assets(fd, prefix=""):
             with directory([name], start=fd) as child:
                 yield from local_assets(child, path + "/")
         elif is_asset(name):
+            stem, suffix = os.path.splitext(name)
+            if suffix.lower() in LYRICS:
+                sidecars.append((stem, name))
+                continue
+            relative_parts(path)
+            with regular_file(fd, name) as source:
+                yield path, source
+            if suffix.lower() in AUDIO:
+                audio_stems.add(stem)
+    for stem, name in sidecars:
+        if stem in audio_stems:
+            path = prefix + name
             relative_parts(path)
             with regular_file(fd, name) as source:
                 yield path, source
@@ -160,13 +176,18 @@ def file_version(source):
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def copy_bytes(source, target, size, digest=None, *, version=None):
+def copy_bytes(source, target, size, digest=None, *, version=None, decoder=None):
     while size:
         block = source.read(min(size, CHUNK_SIZE))
         if not block:
             raise SyncError("file stream ended before the declared size")
         if len(block) == size and version is not None and file_version(source) != version:
             raise SyncError("source changed during transfer")
+        if decoder is not None:
+            try:
+                decoder.decode(block, final=len(block) == size)
+            except UnicodeDecodeError:
+                raise SyncError("lyric sidecar is not UTF-8") from None
         target.write(block)
         if digest is not None:
             digest.update(block)
@@ -197,7 +218,11 @@ def install(root, parent, name, size, expected_digest, source, owner, reserve):
     try:
         digest = hashlib.sha256()
         with os.fdopen(fd, "wb") as upload:
-            copy_bytes(source, upload, size, digest)
+            decoder = (
+                codecs.getincrementaldecoder("utf-8")()
+                if Path(name).suffix.lower() in LYRICS else None
+            )
+            copy_bytes(source, upload, size, digest, decoder=decoder)
             if digest.hexdigest() != expected_digest:
                 raise SyncError(f"SHA-256 mismatch for {name!r}")
             os.fchown(upload.fileno(), *owner)
@@ -299,7 +324,13 @@ def sync(command, music_dir, *, apply, retry):
         counts = dict.fromkeys(("missing", "identical", "conflict", "added"), 0)
         if not retry:
             with directory(music_dir.absolute().parts[1:]) as root:
+                audio_status = {}
                 for path, source in local_assets(root):
+                    stem, suffix = os.path.splitext(path)
+                    if suffix.lower() in LYRICS and not audio_status.get(stem):
+                        counts["conflict"] += 1
+                        print(f"conflict: {json.dumps(path, ensure_ascii=False)}", flush=True)
+                        continue
                     version = file_version(source)
                     size = version[0]
                     if size == 0:
@@ -317,6 +348,10 @@ def sync(command, music_dir, *, apply, retry):
                         source.seek(0)
                         copy_bytes(source, process.stdin, size, version=version)
                         status = expect_response(process.stdout, "added", "identical", "conflict")["status"]
+                    if suffix.lower() in AUDIO:
+                        audio_status[stem] = stem not in audio_status and (
+                            status in ("identical", "added") or (not apply and status == "missing")
+                        )
                     counts[status] += 1
                     if status != "identical":
                         print(f"{status}: {json.dumps(path, ensure_ascii=False)}", flush=True)

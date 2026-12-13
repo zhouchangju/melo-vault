@@ -82,6 +82,51 @@ class SyncOriginalsTest(unittest.TestCase):
     def assert_success(self, run):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    def test_same_stem_lyric_sidecars_transfer_without_overwriting_manual_lyrics(self):
+        name = "白昼"
+        tracks = {
+            f"{name}.flac": b"fixture audio",
+            f"{name}.ttml": "<p>云 开</p>".encode(),
+            f"{name}.elrc": "[00:01]<00:01>云 <00:02>开".encode(),
+            f"{name}.lrc": "[00:01]云 开".encode(),
+        }
+        for filename, content in tracks.items():
+            (self.source / filename).write_bytes(content)
+        (self.source / "orphan.lrc").write_text("no matching audio")
+        manual = self.remote / f"{name}.lrc"
+        manual.write_text("manual lyric")
+
+        preview = self.sync()
+        self.assertEqual(preview.returncode, 1, preview.stderr)
+        self.assertIn("missing=3 identical=0 conflict=1 added=0", preview.stdout)
+        self.assertFalse(self.hook_log.exists())
+
+        applied = self.sync("--apply")
+        self.assertEqual(applied.returncode, 1, applied.stderr)
+        self.assertIn("missing=0 identical=0 conflict=1 added=3", applied.stdout)
+        self.assertEqual(set(os.listdir(self.remote)), set(tracks))
+        for filename, content in tracks.items():
+            if filename != manual.name:
+                self.assertEqual((self.remote / filename).read_bytes(), content)
+        self.assertEqual(manual.read_text(), "manual lyric")
+        self.assertEqual(self.hook_log.read_text(), "refresh\n")
+
+    def test_audio_conflict_does_not_install_lyrics_for_a_different_recording(self):
+        (self.source / "demo.flac").write_bytes(b"local")
+        (self.remote / "demo.flac").write_bytes(b"other")
+        (self.source / "demo.lrc").write_text("[00:01]Local")
+        result = self.sync("--apply")
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.remote / "demo.lrc").exists())
+        self.assertFalse(self.hook_log.exists())
+
+    def test_receiver_rejects_non_utf8_lyric_sidecar(self):
+        content = b"[00:01]\xe4\xb8"
+        request = {"path": "title.ttml", "size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+        with self.assertRaisesRegex(original.SyncError, "lyric sidecar is not UTF-8"):
+            self.receive(request, content, reserve=0)
+        self.assertEqual(os.listdir(self.remote), [])
+
     def test_preview_apply_and_repeat_preserve_names_and_bytes(self):
         album_name = "现场 Cafe\u0301"
         track_name = "白昼 '01' #1.FLAC"
@@ -250,7 +295,8 @@ class SyncOriginalsTest(unittest.TestCase):
     def test_receiver_rejects_traversal_and_non_assets(self):
         for path in ("../escape.wav", "/escape.wav", "folder//escape.wav",
                      "folder/./escape.wav", "folder/../escape.wav", "bad\0name.wav",
-                     "bad\udcff.wav", "photo.png", "folder/", "other.exe"):
+                     "bad\udcff.wav", "photo.png", "folder/", "other.exe",
+                     "../escape.ttml", "folder/../escape.elrc", "/escape.lrc"):
             with self.subTest(path=path), self.assertRaises((original.SyncError, UnicodeError)):
                 self.receive({"path": path, "size": 0, "sha256": hashlib.sha256(b"").hexdigest()})
         self.assertEqual(os.listdir(self.remote), [])
