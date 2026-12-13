@@ -2,6 +2,14 @@
 
 Melo Vault 保存你的历次 QQ 音乐歌单，用场景和明确的个人反馈选歌。Navidrome 管理你自己提供的音频。伴听页支持原音质缓存、离线播放，以及手机和 Mac 之间的在线接力。JellyBox 也可以作为独立的原生客户端。
 
+## 歌词与车载显示
+
+播放时点唱片或当前歌词，进入[歌词页](docs/lyrics-player.md)。点某一行会跳到该句。**设备 → 歌词设置** 可选择逐字高亮、译文、单曲时间校准和车载歌词。车载模式默认关闭，开启后会将系统媒体标题改成当前歌词，实际车屏和锁屏表现取决于浏览器、手机和车机。
+
+- [匹配并保存歌词](docs/lyrics-sources.md)与[自动检查新增歌曲](docs/lyrics-refresh.md)
+- [本地人声分离和时间对齐](docs/lyrics-align.md)
+- [歌词接口](docs/lyrics-api.md)、[同步原件和歌词](docs/sync-originals.md)及[离线播放](docs/offline.md)
+
 ## 已部署的 Mac
 
 ```sh

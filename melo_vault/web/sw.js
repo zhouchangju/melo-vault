@@ -1,8 +1,10 @@
 "use strict";
 
-const shellCache = "melo-shell-v3";
-const shellPaths = ["/", "/app.css", "/app.js", "/offline.js", "/manifest.webmanifest", "/icon.svg"];
+const shellCache = "melo-shell-v4";
+const shellPaths = ["/", "/app.css", "/app.js", "/offline.js", "/lyrics.js", "/manifest.webmanifest", "/icon.svg"];
 const originalsPrefix = "/.melo-offline/";
+const lyricsPrefix = "/.melo-lyrics/";
+const lyricsLimit = 1024 ** 2;
 const autoBudget = 1024 ** 3;
 const trackLimit = 64 * 1024 ** 2;
 const trackLimitError = "单首离线原件不能超过 64 MiB。";
@@ -11,10 +13,13 @@ const chunkSize = 1024 ** 2;
 const bindings = new Map();
 const connections = new Map();
 const transfers = new Map();
+const lyricRequests = new Map();
+const lyricFills = new Map();
 let database;
 let syncInFlight;
 let onlineIndex;
 let fence = 0;
+let bindingEpoch = 0;
 let changes = Promise.resolve();
 
 self.addEventListener("install", (event) => {
@@ -75,6 +80,9 @@ const read = (store, key) => transaction([store], "readonly", (stores) => result
 const settings = () => read("settings", "active");
 const identity = (item) => JSON.stringify([item.key, item.nav_id]);
 const audioPath = (item) => "/api/audio?" + new URLSearchParams({ key: item.key, nav_id: item.nav_id });
+const lyricsPath = (item) => "/api/lyrics?" + new URLSearchParams({ key: item.key, nav_id: item.nav_id });
+const lyricsKey = (hash) => [hash, -1];
+const originalRange = (hash) => IDBKeyRange.bound(lyricsKey(hash), [hash, Number.MAX_SAFE_INTEGER]);
 const hexHash = /^[0-9a-f]{64}$/;
 const allStores = ["settings", "tracks", "originals", "clients"];
 
@@ -85,10 +93,14 @@ function mutate(work) {
 }
 
 function resetBindings() {
+  bindingEpoch++;
   bindings.clear();
   onlineIndex = undefined;
   for (const transfer of transfers.values()) transfer.abort?.();
   transfers.clear();
+  for (const request of lyricRequests.values()) request.controller.abort();
+  lyricRequests.clear();
+  lyricFills.clear();
 }
 
 async function announceReset(except) {
@@ -266,7 +278,11 @@ async function reconcileOriginals(profile, items) {
       const current = currentByRecording.get(entry.nav_id);
       if (!current || current.sha256 === entry.sha256) continue;
       const alias = currentByHash.get(entry.sha256);
-      if (alias) stores.tracks.put({ ...entry, ...alias }, entry.sha256);
+      if (alias) {
+        forgetLyrics(entry.sha256);
+        stores.originals.delete(lyricsKey(entry.sha256));
+        stores.tracks.put({ ...entry, ...alias, cacheId: crypto.randomUUID() }, entry.sha256);
+      }
       else removeOriginal(stores, entry.sha256);
     }
   });
@@ -283,7 +299,7 @@ async function inventory(binding) {
     if (profile?.generation !== binding.generation) throw new Error("离线会话已切换。");
     const entries = await result(tracks.getAll());
     entries.sort((left, right) => right.used - left.used);
-    return { enabled: profile.enabled, tracks: entries };
+    return { enabled: profile.enabled, tracks: entries.map(({ cacheId, ...entry }) => entry) };
   });
 }
 
@@ -298,8 +314,9 @@ function trim(stores, entries, budget) {
 }
 
 function removeOriginal(stores, hash) {
+  forgetLyrics(hash);
   stores.tracks.delete(hash);
-  stores.originals.delete(IDBKeyRange.bound([hash, 0], [hash, Number.MAX_SAFE_INTEGER]));
+  stores.originals.delete(originalRange(hash));
 }
 
 function updateTracks(binding, operation) {
@@ -324,12 +341,20 @@ async function verifyAndStore(binding, item, bytes, type, pinned) {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
   if (hash !== item.sha256) throw new Error("原件校验失败，未保存。");
-  await mutate(async () => {
+  return mutate(async () => {
     if (!currentOriginal(binding, item)) throw new Error("原件已更新，请重新选择下载。");
-    await updateTracks(binding, async (stores) => {
+    return updateTracks(binding, async (stores) => {
       const entries = await result(stores.tracks.getAll());
       const existing = entries.find((entry) => entry.sha256 === hash);
-      const entry = { ...item, type, pinned: pinned || !!existing?.pinned, used: Date.now() };
+      const sameRecording = existing && identity(existing) === identity(item);
+      const entry = {
+        ...item, type, pinned: pinned || !!existing?.pinned, used: Date.now(),
+        cacheId: (sameRecording && existing.cacheId) || crypto.randomUUID(),
+      };
+      if (existing && !sameRecording) {
+        forgetLyrics(hash);
+        stores.originals.delete(lyricsKey(hash));
+      }
       // WebKit cannot reliably persist worker-created Blobs. Byte chunks also keep seeks bounded.
       if (!existing) {
         for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) {
@@ -338,6 +363,7 @@ async function verifyAndStore(binding, item, bytes, type, pinned) {
       }
       stores.tracks.put(entry, hash);
       trim(stores, [...entries.filter((prior) => prior.sha256 !== hash), entry], autoBudget);
+      return entry.cacheId;
     });
   });
 }
@@ -367,21 +393,161 @@ function activeTransfer(binding, item) {
   return transfers.get(`${binding.generation}/${item.sha256}`);
 }
 
-async function download(binding, key, pin, clientId, job, hash, cancelled) {
+const lyricRequestKey = (binding, item) => `${item.sha256}/${binding.generation}/${identity(item)}`;
+const lyricHeaders = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" };
+
+function forgetLyrics(hash) {
+  for (const pending of [lyricRequests, lyricFills]) {
+    for (const key of pending.keys()) {
+      if (key.startsWith(hash + "/")) pending.delete(key);
+    }
+  }
+}
+
+function lyricResponse({ body, response }) {
+  if (response) return response.clone();
+  return body ? new Response(body, { headers: lyricHeaders })
+    : new Response(null, { status: 502, headers: lyricHeaders });
+}
+
+async function fetchLyrics(request, signal) {
+  const response = await fetch(request, { cache: "no-store", signal });
+  if (response.status !== 200) return { response };
+  const reader = response.body?.getReader();
+  if (!reader) return {};
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const parts = [];
+  let size = 0;
+  try {
+    if (Number(response.headers.get("Content-Length")) > lyricsLimit) return {};
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > lyricsLimit) return {};
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    const body = parts.join("");
+    const data = JSON.parse(body);
+    if (typeof data?.recording === "string" && data.recording
+      && ["word", "line", "plain", "none"].includes(data.kind) && Array.isArray(data.lines)) return { body };
+    return {};
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return {};
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
+function requestLyrics(binding, item) {
+  const key = lyricRequestKey(binding, item);
+  let pending = lyricRequests.get(key);
+  if (!pending) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    pending = { controller, done: fetchLyrics(lyricsPath(item), controller.signal).finally(() => {
+      clearTimeout(timer);
+      if (lyricRequests.get(key) === pending) lyricRequests.delete(key);
+    }) };
+    lyricRequests.set(key, pending);
+  }
+  return pending.done;
+}
+
+function lyricTarget(binding, item) {
+  return updateTracks(binding, async ({ tracks, originals }) => {
+    const entry = await result(tracks.get(item.sha256));
+    if (!entry || entry.nav_id !== item.nav_id) return null;
+    if (!entry.cacheId) {
+      entry.cacheId = crypto.randomUUID();
+      tracks.put(entry, item.sha256);
+    }
+    const cached = await result(originals.get(lyricsKey(item.sha256)));
+    return { cacheId: entry.cacheId, cached: !!cached };
+  });
+}
+
+function saveLyrics(binding, item, cacheId, body) {
+  return mutate(async () => {
+    if (!currentOriginal(binding, item)) return;
+    await updateTracks(binding, async ({ tracks, originals }) => {
+      const entry = await result(tracks.get(item.sha256));
+      if (entry?.cacheId === cacheId) originals.put(body, lyricsKey(item.sha256));
+    });
+  });
+}
+
+function backfillLyrics(event, binding, item) {
+  const key = lyricRequestKey(binding, item);
+  if (lyricFills.has(key)) return;
+  const fill = (async () => {
+    const target = await lyricTarget(binding, item);
+    if (!target || target.cached || !currentOriginal(binding, item)) return;
+    const { body } = await requestLyrics(binding, item);
+    if (body) await saveLyrics(binding, item, target.cacheId, body);
+  })().catch(() => {}).finally(() => {
+    if (lyricFills.get(key) === fill) lyricFills.delete(key);
+  });
+  lyricFills.set(key, fill);
+  event.waitUntil(fill);
+}
+
+async function feedLyrics(event, url) {
+  const request = event.request;
+  const itemKey = identity({ key: url.searchParams.get("key"), nav_id: url.searchParams.get("nav_id") });
+  const binding = bindings.get(event.clientId);
+  const item = binding?.items?.get(itemKey);
+  if (!item || url.search !== new URL(lyricsPath(item), url).search
+    || request.credentials === "omit" || request.headers.has("Authorization")) {
+    return lyricResponse(await fetchLyrics(request, request.signal));
+  }
+
+  const pending = requestLyrics(binding, item);
+  const key = lyricRequestKey(binding, item);
+  const transfer = activeTransfer(binding, item);
+  if (!lyricFills.has(key)) {
+    const target = lyricTarget(binding, item);
+    const fill = Promise.all([target, pending]).then(async ([original, { body }]) => {
+      if (!body) return;
+      const cacheId = original?.cacheId ?? await transfer?.done;
+      if (cacheId) await saveLyrics(binding, item, cacheId, body);
+    }).catch(() => {}).finally(() => {
+      if (lyricFills.get(key) === fill) lyricFills.delete(key);
+    });
+    if (transfer) lyricFills.set(key, fill);
+    event.waitUntil(fill);
+  }
+  const lyrics = await pending;
+  if (!currentOriginal(binding, item)) return new Response(null, { status: 409, headers: lyricHeaders });
+  return lyricResponse(lyrics);
+}
+
+async function download(event, binding, key, pin, clientId, job, hash, cancelled) {
   const item = binding.items.get(key);
   if (pin && item?.sha256 !== hash) throw new Error("原件已更新，请重新选择下载。");
   if (!item || cancelled() || (!pin && item.size > preloadLimit)) return;
   if (item.size > trackLimit) throw new Error(trackLimitError);
-  if (await touch(binding, item.sha256, pin)) return;
+  if (await touch(binding, item.sha256, pin)) {
+    backfillLyrics(event, binding, item);
+    return;
+  }
   const pending = activeTransfer(binding, item);
   if (pending) {
     if (!pin) return;
     await pending.done.catch(() => {});
-    if (await touch(binding, item.sha256, pin)) return;
+    if (await touch(binding, item.sha256, pin)) {
+      backfillLyrics(event, binding, item);
+      return;
+    }
     const replacement = activeTransfer(binding, item);
     if (replacement) {
       await replacement.done;
-      if (await touch(binding, item.sha256, pin)) return;
+      if (await touch(binding, item.sha256, pin)) {
+        backfillLyrics(event, binding, item);
+        return;
+      }
     }
   }
   if (cancelled()) return;
@@ -403,7 +569,7 @@ async function download(binding, key, pin, clientId, job, hash, cancelled) {
         offset += value.byteLength;
       }
       if (controller.signal.aborted) throw new Error("下载已取消。");
-      await verifyAndStore(binding, item, bytes.subarray(0, offset), response.headers.get("Content-Type") || "", pin);
+      return await verifyAndStore(binding, item, bytes.subarray(0, offset), response.headers.get("Content-Type") || "", pin);
     } finally {
       controller.abort();
     }
@@ -411,6 +577,7 @@ async function download(binding, key, pin, clientId, job, hash, cancelled) {
   await storeTransfer(binding, item, work, {
     abort: () => controller.abort(), clientId, job, prefetch: !pin,
   }).done;
+  backfillLyrics(event, binding, item);
 }
 
 function trackOriginal(event, binding, item, response) {
@@ -431,7 +598,10 @@ function trackOriginal(event, binding, item, response) {
           if (seen === item.size) {
             new Blob(pieces).arrayBuffer().then((bytes) => verifyAndStore(
               binding, item, new Uint8Array(bytes), response.headers.get("Content-Type") || "", false,
-            )).then(finish, settle);
+            )).then((cacheId) => {
+              backfillLyrics(event, binding, item);
+              finish(cacheId);
+            }, settle);
           } else finish();
           return;
         }
@@ -532,7 +702,10 @@ async function feedAudio(event, url) {
         item = binding.items.get(key);
         entry = item && await cachedOriginal(binding, item.sha256);
       }
-      if (entry && currentOriginal(binding, item)) return serveOriginal(binding, entry, request);
+      if (entry && currentOriginal(binding, item)) {
+        if (request.method === "GET") backfillLyrics(event, binding, item);
+        return serveOriginal(binding, entry, request);
+      }
     }
   } catch {}
   const response = await fetch(request);
@@ -550,12 +723,36 @@ async function localAudio(event, hash) {
   return new Response(null, { status: 404 });
 }
 
+async function localLyrics(event, hash) {
+  const before = bindingEpoch;
+  if (event.request.method === "GET" && hexHash.test(hash) && event.clientId) {
+    try {
+      const body = await transaction(allStores, "readonly", async (stores) => {
+        const profile = await result(stores.settings.get("active"));
+        const binding = await result(stores.clients.get(event.clientId));
+        if (!profile?.enabled || profile.locked || binding?.mode !== "offline"
+          || binding.generation !== profile.generation || !await result(stores.tracks.get(hash))) return null;
+        return result(stores.originals.get(lyricsKey(hash)));
+      });
+      if (before === bindingEpoch && body) return new Response(body, { headers: lyricHeaders });
+    } catch {}
+  }
+  return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+}
+
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin || !["GET", "HEAD"].includes(request.method)) return;
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith(lyricsPrefix)) {
+    event.respondWith(localLyrics(event, url.pathname.slice(lyricsPrefix.length)));
+    return;
+  }
+  if (!["GET", "HEAD"].includes(request.method)) return;
   if (url.pathname === "/api/audio") {
     event.respondWith(feedAudio(event, url));
+  } else if (url.pathname === "/api/lyrics" && request.method === "GET") {
+    event.respondWith(feedLyrics(event, url));
   } else if (url.pathname.startsWith(originalsPrefix)) {
     event.respondWith(localAudio(event, url.pathname.slice(originalsPrefix.length)));
   } else if (shellPaths.includes(url.pathname) && request.method === "GET") {
@@ -566,7 +763,7 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
-async function handle(clientId, data, cancelled) {
+async function handle(event, clientId, data, cancelled) {
   if (data.action === "clear" || data.action === "expire") return endSession(clientId, data.action === "clear");
   if (data.action === "connect") return inventory(await connect(clientId));
   if (data.action === "refresh") {
@@ -617,7 +814,7 @@ async function handle(clientId, data, cancelled) {
     return plan;
   }
   if (data.action === "pin" || data.action === "preload") {
-    await download(binding, data.key, data.action === "pin", clientId, data.job, data.hash, cancelled);
+    await download(event, binding, data.key, data.action === "pin", clientId, data.job, data.hash, cancelled);
     return;
   }
   throw new Error("未知离线操作。");
@@ -635,7 +832,7 @@ self.addEventListener("message", (event) => {
     if (previous) clearTimeout(previous);
     cancelledJobs.set(job, setTimeout(() => cancelledJobs.delete(job), 200_000));
   }
-  event.waitUntil(handle(clientId, data, () => cancelledJobs.has(job)).then(
+  event.waitUntil(handle(event, clientId, data, () => cancelledJobs.has(job)).then(
     (value) => port.postMessage({ value }),
     (error) => port.postMessage({ error: error.name === "QuotaExceededError" ? "设备存储空间不足。" : error.message }),
   ).finally(() => port.close()));

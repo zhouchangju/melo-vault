@@ -8,6 +8,8 @@
 
 伴听服务连不上时，打开原网址或主屏幕 App，即可从 **离线音乐** 列表播放本机原件。支持暂停、上一首、下一首和拖动进度。恢复连接时让当前歌曲继续播放，暂停后可回到在线界面。离线进度不会覆盖其他设备的队列。
 
+伴听页在原件校验通过后尝试保存歌词，每首最多 1 MiB。在线播放已缓存的原件时，伴听页会补取缺失的歌词。音频可以先播放或下载完成，歌词另行保存。离线时只能查看已经保存的歌词。移除或淘汰原件也会删除对应歌词。关闭 **允许此设备离线播放** 后，离线页面无法读取原件或歌词。
+
 主动退出登录或切换账号会清除该站点保存的曲目。离线退出后，页面下次连网时补发退出请求。在线会话过期时锁定离线原件，同一账号重新登录后可以复用。离线模式不保存口令和会话令牌。浏览器清理站点数据、隐私模式或存储空间不足时，离线原件可能丢失。原件能否播放取决于设备解码支持。非安全来源或没有站点存储能力的浏览器保持在线功能。
 
-本地验证用例用隔离的 loopback Relay、合成 WAV 和 SHA-256 索引。运行 `MELO_TEST_BROWSER=1 python -m unittest tests.test_offline`。加上 `MELO_TEST_OFFLINE_WEBKIT=1` 使用 WebKit 播放。如浏览器不在 Playwright 默认路径，用 `MELO_CHROMIUM` 指定 Chromium 可执行文件。
+本地验证用例使用隔离的回环服务、合成音频和 SHA-256 索引。运行 `MELO_TEST_BROWSER=1 python -m unittest tests.test_offline tests.test_lyrics_cache`。加上 `MELO_TEST_OFFLINE_WEBKIT=1` 使用 WebKit。如浏览器不在 Playwright 默认路径，用 `MELO_CHROMIUM` 指定 Chromium 可执行文件。

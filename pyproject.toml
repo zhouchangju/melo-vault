@@ -16,4 +16,4 @@ packages = ["melo_vault"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-melo_vault = ["web/index.html", "web/app.css", "web/app.js", "web/offline.js", "web/sw.js", "web/manifest.webmanifest", "web/icon.svg"]
+melo_vault = ["web/index.html", "web/app.css", "web/app.js", "web/lyrics.js", "web/offline.js", "web/sw.js", "web/manifest.webmanifest", "web/icon.svg"]

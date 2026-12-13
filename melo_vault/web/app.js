@@ -504,7 +504,7 @@ document.addEventListener("click", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || byId("offline-sheet").open) return;
+  if (event.key !== "Escape" || byId("offline-sheet").open || byId("lyrics-sheet").open) return;
   for (const [trigger, panel] of [["device-trigger", "device-panel"], ["save-toggle", "save-form"]]) {
     if (byId(trigger).getAttribute("aria-expanded") === "true") {
       closePanel(trigger, panel, true);
@@ -1435,6 +1435,8 @@ function renderDiscSpin() {
   const spinning = String(!!flowing && !audio.seeking && !audio.error);
   const player = byId("player");
   if (player.dataset.spinning !== spinning) player.dataset.spinning = spinning;
+  const sheet = byId("lyrics-sheet");
+  if (sheet.dataset.spinning !== spinning) sheet.dataset.spinning = spinning;
 }
 
 function renderPlayer() {
@@ -1559,16 +1561,19 @@ function renderOfflineTimeline() {
 }
 
 function renderMediaSession(item, local, playing) {
+  if (!local || !item) lyrics?.close();
   if (!("mediaSession" in navigator)) return;
   navigator.mediaSession.playbackState = local && item ? (playing ? "playing" : "paused") : "none";
   if (typeof MediaMetadata !== "function") return;
-  const title = item?.title || "";
-  const artist = item?.artists.join("、") || "";
+  const carLine = playing && lyrics?.carLine();
+  const title = carLine ? carLine.title : item?.title || "";
+  const artist = carLine ? (carLine.includeSong ? item.title : "") : item?.artists.join("、") || "";
+  const album = carLine ? "" : item?.album || "";
   const current = navigator.mediaSession.metadata;
   if (!local || !item) {
     if (current) navigator.mediaSession.metadata = null;
-  } else if (current?.title !== title || current.artist !== artist || current.album !== item.album) {
-    navigator.mediaSession.metadata = new MediaMetadata({ title, artist, album: item.album || "" });
+  } else if (current?.title !== title || current.artist !== artist || current.album !== album) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title, artist, album });
   }
 }
 
@@ -1580,6 +1585,7 @@ function stopLocal(unload = false) {
   media = null;
   audio.pause();
   audio.muted = false;
+  lyrics?.setTrack(null);
   renderDiscSpin();
   if (unload && audio.hasAttribute("src")) {
     audio.removeAttribute("src");
@@ -1760,6 +1766,9 @@ function prepareMedia(item) {
     key: item.key, source, blobURL: media?.blobURL, resume, flowing,
     phase: "arming", cancel: () => {},
   };
+  const lyricsURL = offline?.local ? "/.melo-lyrics/" + item.sha256 : source.replace("/api/audio?", "/api/lyrics?");
+  lyrics?.setTrack(item, lyricsURL);
+  renderMediaSession(item, true, false);
   return media;
 }
 
@@ -1822,6 +1831,7 @@ async function finishPlayback(token, position) {
   if (media !== token || !owns() || pageHidden || (!started && !audio.ended)) return false;
   token.phase = "active";
   audio.muted = false;
+  lyrics?.refresh();
   return !audio.paused || audio.ended;
 }
 
@@ -2253,6 +2263,7 @@ window.addEventListener("pagehide", () => {
   if (media?.phase === "recovering") playFailure();
   audio.pause();
   renderDiscSpin();
+  lyrics?.refresh();
 });
 window.addEventListener("pageshow", () => {
   if (!pageHidden) return;
@@ -2291,6 +2302,17 @@ if ("mediaSession" in navigator) {
     }
   }
 }
+
+const lyrics = typeof createMeloLyrics === "function" ? createMeloLyrics({
+  audio,
+  seek: (ms) => offline?.local ? setPosition(ms) : seekTo(ms),
+  isReady: () => media?.phase === "active" && audio.readyState >= 1,
+  onCarLine: () => {
+    const local = offline?.local;
+    const item = local ? local.item : track();
+    renderMediaSession(item, !!local || owns(), !!item && (local ? !audio.paused && !audio.ended : isPlaying()));
+  },
+}) : null;
 
 const offline = typeof createMeloOffline === "function" ? createMeloOffline({
   audio,

@@ -25,15 +25,17 @@ from threading import Lock
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
-from . import audio_index, catalog, db, relay_state
+from . import audio_index, catalog, db, lyrics, relay_state
 from .mix_spec import NO_RECORDING_YEARS, MixSpec, require_text
 from .mixes import _resolve_playlists
+from .nav_transport import NavidromeError
 from .relay_state import RequestError, boolean, integer, text
 
 _STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/lyrics.js": ("lyrics.js", "text/javascript; charset=utf-8"),
     "/offline.js": ("offline.js", "text/javascript; charset=utf-8"),
     "/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
     "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
@@ -354,7 +356,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
         except ValueError:
             raise RequestError(400, "请求地址无效") from None
-        if url.scheme or url.netloc or url.fragment or (url.query and url.path != "/api/audio"):
+        if (url.scheme or url.netloc or url.fragment
+                or (url.query and url.path not in ("/api/audio", "/api/lyrics"))):
             raise RequestError(400, "请求地址无效")
         method, path = self.command, url.path
 
@@ -385,6 +388,9 @@ class RelayHandler(BaseHTTPRequestHandler):
             return
         if method in ("GET", "HEAD") and path == "/api/audio":
             self._audio(url.query)
+            return
+        if method == "GET" and path == "/api/lyrics":
+            self._lyrics(url.query)
             return
 
         operations = {
@@ -719,19 +725,51 @@ class RelayHandler(BaseHTTPRequestHandler):
                     playback["reporting_warning"] = "接力状态已保存，音乐服务的播放记录上报失败。"
         return self._queue_response(playback)
 
-    def _audio(self, query):
+    def _media_track(self, query, *, require_nav_id=False):
         try:
             params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2)
             if set(params) - {"key", "nav_id"} or any(len(values) != 1 for values in params.values()):
                 raise ValueError
-            key = text({"key": params["key"][0]}, "key", 256)
-            nav_id = params.get("nav_id", [None])[0]
+            fields = {name: values[0] for name, values in params.items()}
+            key = text(fields, "key", 256)
+            nav_id = text(fields, "nav_id", 256) if require_nav_id else fields.get("nav_id")
         except (KeyError, ValueError):
-            raise RequestError(400, "音频曲目键无效") from None
+            raise RequestError(400, "播放曲目键无效") from None
         with closing(db.connect(self.server.home)) as conn, db.transaction(conn, write=False):
             track = self._playback_lookup(conn, (nav_id,))(key, nav_id)
+            if require_nav_id and track:
+                recordings = catalog.publication_recordings(
+                    conn, self.server.client.server_key, (track["nav_id"],)
+                )
+                track = recordings.get(track["nav_id"])
         if not track:
             raise RequestError(404, "找不到可播放的曲目")
+        return track
+
+    def _lyrics(self, query):
+        from .navidrome import _get_song
+
+        track = self._media_track(query, require_nav_id=True)
+        client = self.server.client
+        nav_id = track["nav_id"]
+        try:
+            song = _get_song(client, nav_id, allow_retired=True)
+            if song is None or not catalog.publication_identity_matches(track, song):
+                raise RequestError(404, "找不到可播放的曲目")
+            payload = client.call("getLyricsBySongId", id=nav_id, enhanced="true")
+            raw = lyrics.encode(payload, track["nav_key"])
+        except NavidromeError as error:
+            if error.code == 70:
+                raise RequestError(404, "找不到可播放的曲目") from None
+            raise RequestError(502, "暂时无法读取歌词") from None
+        except RequestError:
+            raise
+        except (OSError, TypeError, ValueError):
+            raise RequestError(502, "暂时无法读取歌词") from None
+        self._send(200, raw, "application/json; charset=utf-8", {})
+
+    def _audio(self, query):
+        track = self._media_track(query)
         ranges = self.headers.get_all("Range", [])
         match = _BYTE_RANGE.fullmatch(ranges[0]) if len(ranges) == 1 else None
         if ranges and not _valid_range(match):

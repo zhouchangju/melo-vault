@@ -10,6 +10,7 @@
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="stylesheet" href="/app.css">
   <script src="/offline.js" defer></script>
+  <script src="/lyrics.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body data-screen="checking" data-busy="false">
@@ -149,6 +150,24 @@
           <input id="device-label" type="text" maxlength="32" autocomplete="off">
           <p id="catalog-count" class="muted"></p>
           <button id="offline-trigger" type="button" class="quiet" aria-haspopup="dialog" hidden>离线音乐</button>
+          <details id="lyrics-settings" hidden>
+            <summary>歌词设置</summary>
+            <div class="lyrics-settings-fields">
+              <label class="lyrics-setting"><span>逐字高亮</span><input id="lyrics-words" type="checkbox" checked></label>
+              <label class="lyrics-setting"><span>译文</span><select id="lyrics-translation">
+                <option value="auto">自动</option><option value="show">显示</option><option value="off">关闭</option>
+              </select></label>
+              <div class="lyrics-setting"><label for="lyrics-offset">本曲延后（毫秒）</label>
+                <input id="lyrics-offset" type="number" min="-10000" max="10000" step="50" inputmode="numeric" value="0" disabled>
+              </div>
+              <button id="lyrics-reset-offset" type="button" class="quiet" disabled>重置本曲校准</button>
+              <label class="lyrics-setting"><span>车载歌词（实验）</span><input id="lyrics-car" type="checkbox" aria-describedby="lyrics-car-note"></label>
+              <p id="lyrics-car-note" class="muted">歌词会替换系统媒体标题，也可能出现在锁屏。车机是否显示、何时刷新由设备决定。</p>
+              <label class="lyrics-setting" id="lyrics-car-format" hidden><span>车载显示</span><select id="lyrics-car-style">
+                <option value="song">歌词和歌名</option><option value="line">只显示歌词</option>
+              </select></label>
+            </div>
+          </details>
           <button id="logout" type="button" class="quiet">退出登录</button>
         </div>
         <button id="sync" type="button" class="glass icon-button" aria-label="同步曲库" title="同步曲库"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-refresh"/></svg></button>
@@ -156,8 +175,8 @@
     </header>
     <main class="space">
       <section id="player" class="player" aria-label="播放器" data-playing="false" data-queued="false" data-ready="false" data-local="false">
-        <div id="cover" class="orbit" aria-hidden="true">
-          <div class="disc-rotor">
+        <div id="cover" class="orbit">
+          <div class="disc-rotor" aria-hidden="true">
             <div class="etch"></div>
             <div class="hub">
               <div class="label"></div>
@@ -166,9 +185,9 @@
               </div>
             </div>
           </div>
-          <div class="holo"></div>
-          <div class="hole"></div>
-          <svg class="disc-engraving" viewBox="0 0 360 360" focusable="false">
+          <div class="holo" aria-hidden="true"></div>
+          <div class="hole" aria-hidden="true"></div>
+          <svg class="disc-engraving" viewBox="0 0 360 360" aria-hidden="true" focusable="false">
             <defs>
               <path id="disc-title-arc" d="M113 180 A67 67 0 0 1 247 180"/>
               <path id="disc-artist-arc" d="M104 180 A76 76 0 0 0 256 180"/>
@@ -179,6 +198,7 @@
             <text><textPath id="disc-title" href="#disc-title-arc" startOffset="50%"></textPath></text>
             <text><textPath id="disc-artist" href="#disc-artist-arc" startOffset="50%"></textPath></text>
           </svg>
+          <button id="lyrics-open-disc" type="button" aria-label="打开歌词" aria-haspopup="dialog" aria-controls="lyrics-sheet" hidden></button>
         </div>
         <div id="playback" class="desk" hidden>
           <div class="track">
@@ -186,6 +206,12 @@
               <p id="now-status" class="sr-only" hidden></p>
               <h1 id="now-title">开始听歌</h1>
               <p id="now-artists" class="muted" hidden></p>
+              <div class="lyrics-preview">
+                <button id="lyrics-open-line" type="button" aria-label="打开歌词" aria-describedby="lyrics-preview-text" aria-haspopup="dialog" aria-controls="lyrics-sheet" hidden>
+                  <svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-notes"/></svg>
+                  <span id="lyrics-preview-text"></span>
+                </button>
+              </div>
             </div>
             <button id="heart" type="button" class="icon-button" aria-label="喜欢" aria-pressed="false" disabled><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-heart"/></svg></button>
           </div>
@@ -304,6 +330,20 @@
       </section>
     </main>
   </div>
+  <dialog id="lyrics-sheet" aria-labelledby="lyrics-song">
+    <header id="lyrics-header" class="lyrics-header">
+      <div class="lyrics-heading"><h2 id="lyrics-song"></h2><p id="lyrics-artist" class="muted"></p></div>
+      <button id="lyrics-close" type="button" class="quiet" autofocus>返回播放器</button>
+    </header>
+    <div class="lyrics-body">
+      <p id="lyrics-status" class="muted" role="status" hidden></p>
+      <div id="lyrics-scroll" tabindex="0" role="region" aria-label="歌词" hidden>
+        <ol id="lyrics-lines"></ol>
+      </div>
+      <button id="lyrics-follow" type="button" class="quiet" hidden>回到当前歌词</button>
+    </div>
+    <footer id="lyrics-controls" class="lyrics-controls" aria-label="播放控制"></footer>
+  </dialog>
   <dialog id="offline-sheet" class="glass" aria-labelledby="offline-title">
     <div class="offline-heading">
       <h2 id="offline-title">离线音乐</h2>
