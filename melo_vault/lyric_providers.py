@@ -122,7 +122,7 @@ class PublicHTTP:
             self.next_request[source] = self.monotonic() + interval
             started = self.monotonic()
             request = Request(url, headers={
-                "User-Agent": "MeloVault/0.1 (personal music library; lyrics lookup)",
+                "User-Agent": "MeloVault/0.5 (personal music library; lyrics lookup)",
                 "Accept-Encoding": "identity",
             })
             try:

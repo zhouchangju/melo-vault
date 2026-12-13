@@ -1,21 +1,46 @@
+# Python caches, builds, and virtual environments
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
+*.egg
 build/
 dist/
+wheels/
 .venv/
+venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Rust / Navidrome WASI plugin build outputs
+plugin/target/
+*.wasm
+*.ndp
+
+# Private Melo Vault data, runtime state, and secrets
 .melo-vault/
 .audit/
 runtime/
 bin/
 media/
 music/
+snapshots/
 navidrome.json
 private.url
+public.url
+audio-index.json
+lyrics-refresh.json
+.lyrics-refresh.lock
+.env
+.env.*
 *.password
 *.key
 *.pem
@@ -28,12 +53,30 @@ id_ed25519
 *.db
 *.db-shm
 *.db-wal
+*.jsonl
+
+# Local audio and lyric sidecar files
 *.mp3
 *.m4a
 *.aac
+*.alac
 *.flac
 *.wav
 *.ogg
 *.opus
 *.aiff
+*.ttml
+*.elrc
+*.lrc
+
+# OS and editor artifacts
 .DS_Store
+._*
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.tmp
+*.bak

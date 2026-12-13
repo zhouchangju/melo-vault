@@ -4,9 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "melo-vault"
-version = "0.1.0"
-description = "Personal music catalog"
+version = "0.5.0"
+description = "Private personal music catalog, mix engine, synchronized lyrics pipeline, and cross-device companion player for Navidrome"
+readme = "README.md"
+authors = [{ name = "Leo Zhou", email = "leozhou.tech@gmail.com" }]
 requires-python = ">=3.12"
+keywords = ["music", "navidrome", "opensubsonic", "lyrics", "pwa", "self-hosted", "sqlite"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio",
+]
 
 [project.scripts]
 melo = "melo_vault.cli:main"
@@ -16,4 +29,13 @@ packages = ["melo_vault"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-melo_vault = ["web/index.html", "web/app.css", "web/app.js", "web/lyrics.js", "web/offline.js", "web/sw.js", "web/manifest.webmanifest", "web/icon.svg"]
+melo_vault = [
+    "web/index.html",
+    "web/app.css",
+    "web/app.js",
+    "web/lyrics.js",
+    "web/offline.js",
+    "web/sw.js",
+    "web/manifest.webmanifest",
+    "web/icon.svg",
+]
