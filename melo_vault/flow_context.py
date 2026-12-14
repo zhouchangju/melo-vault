@@ -58,19 +58,24 @@ def context_command(args, conn):
     now = datetime.now(UTC)
     with db.transaction(conn, write=False):
         library = catalog.tracks(conn, server_key=args.server_key)
+        server_key = mixes._evidence_server(
+            conn, {row["server_key"] for row in library if row["server_key"] is not None}, args.server_key,
+        )
         tracks = {row["key"]: row for row in library}
         selected = sorted(tracks)
         warnings = []
         reasons = {}
         if spec is not None:
-            result = mixes.generate(conn, spec.json() | {"scene": scene}, now=now.astimezone(), tracks=library)
+            result = mixes.generate(
+                conn, spec.json() | {"scene": scene}, now=now.astimezone(), tracks=library, server_key=server_key,
+            )
             reasons = {row["key"]: row["reasons"] for row in result["items"]}
             selected = list(reasons)
             warnings = result["warnings"]
         end = args.offset + args.limit
         batch = [tracks[key] for key in selected[args.offset:end]]
         current = MixSpec.validate(spec.json() | {"scene": scene}) if spec else MixSpec(scene=scene)
-        collected = mixes.collect_evidence(conn, batch, current, now)
+        collected = mixes.collect_evidence(conn, batch, current, now, server_key=server_key)
 
     items = []
     for row in batch:

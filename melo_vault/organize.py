@@ -353,14 +353,14 @@ def classify_command(args, conn):
     if not 1 <= args.limit <= 100 or args.offset < 0:
         raise ValueError("分类分页需要非负偏移和 1 至 100 首曲目")
     with db.transaction(conn, write=False):
-        tracks = catalog.tracks(conn)
+        tracks = catalog.tracks(conn, server_key=args.server_key)
         index = _track_index(tracks)
         if args.key is not None and args.key not in index:
             raise ValueError("找不到稳定曲目键")
         annotation_rows = mixes._annotation_rows(conn, datetime.now(UTC))
         proposed = suggestions(conn)
         audio = audio_features.cached(conn)
-        memberships = collections.track_memberships(conn, tracks)
+        memberships = collections.track_memberships(conn, tracks, server_key=args.server_key)
         groups = defaultdict(Counter)
         items = []
         matched = 0

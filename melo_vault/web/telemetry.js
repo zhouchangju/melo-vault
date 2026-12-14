@@ -70,7 +70,7 @@ window.meloTelemetry = (() => {
     if (active) finish("select_other");
     const now = new Date();
     active = {
-      scope, since: null, listened: 0,
+      scope, since: null, listened: 0, played: false,
       event: {
         event_id: eventId(), track_key: trackKey, nav_id: navId || null,
         started_at: now.toISOString(),
@@ -84,8 +84,10 @@ window.meloTelemetry = (() => {
 
   function setPlaying(playing) {
     if (!active) return;
-    if (playing) active.since ??= performance.now();
-    else if (active.since !== null) {
+    if (playing) {
+      active.played = true;
+      active.since ??= performance.now();
+    } else if (active.since !== null) {
       active.listened += performance.now() - active.since;
       active.since = null;
     }
@@ -94,10 +96,12 @@ window.meloTelemetry = (() => {
   async function finish(endReason) {
     if (!active) return;
     setPlaying(false);
-    const { event, listened, scope } = active;
+    const { event, listened, scope, played } = active;
     active = null;
     const listened_ms = Math.floor(listened);
-    if (listened_ms < 1000 && endReason !== "completed" && endReason !== "skip_next") return;
+    const keep = listened_ms >= 1000 || endReason === "completed" || endReason === "skip_next"
+      || (endReason === "select_other" && played);
+    if (!keep) return;
     const now = new Date();
     event.ended_at = new Date(Math.max(now.getTime(), Date.parse(event.started_at))).toISOString();
     event.listened_ms = listened_ms;
@@ -106,20 +110,36 @@ window.meloTelemetry = (() => {
     if (credentials?.signedIn) await flush(credentials);
   }
 
+  async function removeBatch(batch) {
+    const persisted = batch.filter((entry) => !memory.has(entry.event_id));
+    if (persisted.length) {
+      await withEvents("readwrite", (store) => {
+        for (const entry of persisted) store.delete(entry.event_id);
+      });
+    }
+    for (const entry of batch) memory.delete(entry.event_id);
+  }
+
   async function drain(options) {
     let uploaded = 0;
+    const pending = [];
     while (credentials === options && navigator.onLine) {
-      const batch = await queued(options.scope);
+      const batch = pending.pop() ?? await queued(options.scope);
       if (!batch.length || credentials !== options) break;
-      const result = await options.requestFn("/api/telemetry", { events: batch.map((entry) => entry.event) });
-      if (result.recorded + result.duplicate + result.skipped !== batch.length) break;
-      const persisted = batch.filter((entry) => !memory.has(entry.event_id));
-      if (persisted.length) {
-        await withEvents("readwrite", (store) => {
-          for (const entry of persisted) store.delete(entry.event_id);
-        });
+      let result;
+      try {
+        result = await options.requestFn("/api/telemetry", { events: batch.map((entry) => entry.event) });
+      } catch (error) {
+        if (![400, 413, 422].includes(error?.status)) break;
+        if (batch.length === 1) await removeBatch(batch);
+        else {
+          const middle = Math.floor(batch.length / 2);
+          pending.push(batch.slice(middle), batch.slice(0, middle));
+        }
+        continue;
       }
-      for (const entry of batch) memory.delete(entry.event_id);
+      if (result.recorded + result.duplicate + result.skipped !== batch.length) break;
+      await removeBatch(batch);
       uploaded += result.recorded;
       if (result.recorded) options.onRecorded?.();
     }

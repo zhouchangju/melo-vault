@@ -136,4 +136,4 @@ melo annotate qq:DEMO --enable 1
 
 ## 反馈历史
 
-`mixes.feedback_history(conn, key=None, limit=100)` 按时间倒序读取反馈变更，包括曲目标识、场景、动作、启用状态、备注、记录时间和可选的到期时间。`mixes.feedback_history_counts(conn)` 按存储的曲目标识统计变更次数。未改变状态的请求不追加记录。
+`mixes.feedback_history(conn, key=None, server_key=None, limit=100)` 按时间倒序读取指定账号的反馈变更，包括曲目标识、场景、动作、启用状态、备注、记录时间和可选的到期时间。`mixes.feedback_history_counts(conn, server_key=None)` 统计同一账号内各曲目的变更次数。省略账号时读取本地记录，升级前的无账号记录也保留在本地。未改变状态的请求不追加记录。

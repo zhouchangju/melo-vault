@@ -227,11 +227,12 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("无法展开曲库数据目录。") from None
         if getattr(args, "requires_db", True):
             with closing(db.connect(args.home)) as conn:
-                if args.command in ("mix", "mixes", "context", "curate"):
+                catch_up = args.command in ("mix", "mixes", "context", "curate")
+                if catch_up or args.command in ("collection", "classify", "feedback"):
                     account = nav_transport.configured_account(args.home)
-                    if account:
-                        listening.catch_up(conn, args.home, account)
                     args.server_key = account.server_key if account else None
+                    if catch_up and account:
+                        listening.catch_up(conn, args.home, account)
                 result = args.handler(args, conn)
         else:
             result = args.handler(args, None)

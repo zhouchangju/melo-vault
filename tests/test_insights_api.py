@@ -11,7 +11,20 @@ from unittest.mock import patch
 
 from melo_vault import catalog, collections, db, listening, mixes, navidrome, telemetry
 from tests import test_relay
+from tests.test_catalog import child, snapshot, song
 from tests.test_listening import STORAGE, record
+
+
+class InsightsUpstream(test_relay.Upstream):
+    song = {"id": "track", "title": "First", "duration": 60}
+
+    def call(self, method, **params):
+        result = super().call(method, **params)
+        if method == "getSong":
+            if self.song is None:
+                raise navidrome.NavidromeError("Retired", code=70)
+            return {"song": self.song}
+        return result
 
 
 class InsightsAPITest(unittest.TestCase):
@@ -23,7 +36,7 @@ class InsightsAPITest(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         test_relay._private(self.home / "listener.password", test_relay._PASSWORD + "\n")
         test_relay._private(self.home / "navidrome.json", "{}")
-        self.upstream = test_relay.Upstream()
+        self.upstream = InsightsUpstream()
         self.enterContext(patch.object(navidrome.Client, "from_home", return_value=self.upstream))
         self.conn = self.enterContext(closing(db.connect(self.home)))
         catalog.sync_tracks(self.conn, self.upstream.server_key, [
@@ -91,6 +104,20 @@ class InsightsAPITest(unittest.TestCase):
         self.server.client = None
         self.assertEqual(self.post("telemetry", good)[0], 422)
 
+    def test_telemetry_accepts_long_ids_and_reuses_event_ids_in_another_account(self):
+        nav_id = "x" * 512
+        for account in (self.upstream.server_key, "foreign-server"):
+            with self.subTest(account=account):
+                catalog.sync_tracks(self.conn, account, [child(nav_id, title=account)])
+                track = next(row for row in catalog.tracks(self.conn, server_key=account) if row["nav_id"] == nav_id)
+                client = InsightsUpstream()
+                client.server_key = account
+                self.server.client = client
+                events = {"events": [self.event("same-id", track_key=track["key"], nav_id=nav_id)]}
+                self.assertEqual(self.success(self.post("telemetry", events))["recorded"], 1)
+                self.assertEqual(self.success(self.post("telemetry", events))["duplicate"], 1)
+                self.assertEqual(telemetry.profile(self.conn, account)["sessions"], 1)
+
     def test_insights_reconcile_three_play_sources_and_sort_lists(self):
         self.assertEqual(self.request("GET", "/api/insights")[0], 401)
         storage = self.home / STORAGE
@@ -103,7 +130,7 @@ class InsightsAPITest(unittest.TestCase):
         mixes.feedback(self.conn, key, "like")
         mixes.feedback(self.conn, self.keys["third"], "dislike")
         mixes.annotate(self.conn, key, tags=["写代码"])
-        collections.create(self.conn, "Reading")
+        collections.create(self.conn, "Reading", server_key=self.upstream.server_key)
         self.success(self.post("telemetry", {"events": [
             self.event("online"),
             self.event("offline", offline=True, source="offline"),
@@ -151,7 +178,7 @@ class InsightsAPITest(unittest.TestCase):
         self.assertEqual(self.post("annotations", disabled | {"enabled": 0})[0], 400)
         self.assertEqual(self.post("annotations", disabled | {"key": self.keys["second"]})[0], 404)
         self.assertEqual(self.post("annotations", disabled | {"key": self.keys["foreign"]})[0], 404)
-        folder = collections.create(self.conn, "Reading")
+        folder = collections.create(self.conn, "Reading", server_key=self.upstream.server_key)
         collections.add_track(self.conn, folder["collection_id"], key, server_key=self.upstream.server_key)
         self.success(self.post("telemetry", {"events": [self.event("offline", offline=True)]}))
         result = self.success(self.post("track-meta", {"keys": [key]}))["meta"][key]
@@ -186,9 +213,18 @@ class InsightsAPITest(unittest.TestCase):
         for action in ("add", "remove"):
             self.assertEqual(self.post("collections", folder | {"action": action, "key": self.keys["foreign"]})[0], 404)
         self.assertTrue(self.success(self.post("collections", track | {"action": "add", "note": "First cut"}))["added"])
-        collections.add_track(self.conn, collection_id, self.keys["foreign"], server_key="foreign-server")
+        with db.transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO user_collection_item VALUES (?, ?, ?, ?)",
+                (collection_id, self.keys["foreign"], "2026-01-05T12:00:00Z", "stale fixture"),
+            )
         items = self.success(self.post("collections/tracks", folder))
         self.assertEqual(items["collection"]["name"], "Writing")
+        listed, = self.success(self.get("collections"))["collections"]
+        insight_folder, = self.success(self.get("insights"))["collections"]
+        self.assertEqual(listed, insight_folder)
+        self.assertEqual(listed, items["collection"])
+        self.assertEqual(listed["track_count"], len(items["items"]))
         row, = items["items"]
         self.assertEqual((row["key"], row["note"], row["play_count"]), (self.keys["track"], "First cut", 4))
         self.assertNotIn("path", row)
@@ -196,6 +232,69 @@ class InsightsAPITest(unittest.TestCase):
         self.assertEqual(self.success(self.post("collections/tracks", folder))["items"], [])
         self.assertTrue(self.success(self.post("collections", folder | {"action": "delete"}))["deleted"])
         self.assertEqual(self.success(self.get("collections")), {"collections": []})
+
+    def test_collection_owner_is_required_for_read_and_mutation(self):
+        created = self.success(self.post("collections", {"action": "create", "name": "Shared name"}))
+        collection = {"collection_id": created["collection_id"]}
+        self.success(self.post("collections", collection | {"action": "add", "key": self.keys["track"]}))
+
+        other = InsightsUpstream()
+        other.server_key = "foreign-server"
+        self.server.client = other
+        self.assertEqual(self.success(self.get("collections")), {"collections": []})
+        self.assertEqual(self.success(self.get("insights"))["collections"], [])
+        self.assertEqual(self.post("collections/tracks", collection)[0], 404)
+        for change in (
+            {"action": "rename", "name": "Other"},
+            {"action": "delete"},
+            {"action": "add", "key": self.keys["foreign"]},
+            {"action": "remove", "key": self.keys["foreign"]},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(self.post("collections", collection | change)[0], 404)
+        same_name = self.success(self.post("collections", {"action": "create", "name": "Shared name"}))
+        self.assertNotEqual(same_name["collection_id"], collection["collection_id"])
+        self.server.client = self.upstream
+        folder = self.success(self.post("collections/tracks", collection))
+        self.assertEqual(folder["collection"]["name"], "Shared name")
+        self.assertEqual([row["key"] for row in folder["items"]], [self.keys["track"]])
+
+    def test_foreign_qq_alias_feedback_does_not_enter_owner_history_or_evidence(self):
+        owner = self.upstream.server_key
+        catalog.sync_tracks(self.conn, owner, [child("linked")])
+        qq = self.home / "qq.json"
+        qq.write_text(json.dumps(snapshot(songs=[song("shared")])))
+        catalog.import_qq(self.conn, qq)
+        key = "qq:shared"
+        self.success(self.post("feedback", {"key": key, "action": "fit", "scene": "coding", "note": "Owner"}))
+        other = InsightsUpstream()
+        other.server_key = "foreign-server"
+        self.server.client = other
+        self.success(self.post("feedback", {"key": key, "action": "like", "scene": "commute", "note": "Other"}))
+        self.assertEqual([row["note"] for row in mixes.feedback_history(self.conn, key, server_key=owner)], ["Owner"])
+        self.assertEqual([row["note"] for row in mixes.feedback_history(self.conn, key, server_key=other.server_key)],
+                         ["Other"])
+        tracks = catalog.tracks(self.conn, server_key=owner)
+        evidence = mixes.collect_evidence(self.conn, tracks, mixes.MixSpec(), datetime.now(UTC), server_key=owner)
+        self.assertEqual(evidence[key].feedback_history_count, 1)
+
+    def test_recycled_or_retired_upstream_id_keeps_local_feedback_and_star_untouched(self):
+        for upstream_song in ({"id": "track", "title": "Different recording"}, None):
+            with self.subTest(upstream_song=upstream_song):
+                self.upstream.song = upstream_song
+                key = self.keys["track"]
+                for action, existing_star in (("like", 0), ("dislike", 1)):
+                    with db.transaction(self.conn):
+                        self.conn.execute("UPDATE nav_track SET starred = ? WHERE nav_key = ?", (existing_star, key))
+                    self.upstream.calls.clear()
+                    result = self.success(self.post("feedback", {"key": key, "action": action}))
+                    self.assertEqual(result, {"ok": True})
+                    self.assertEqual(self.upstream.calls, [("getSong", {"id": "track"})])
+                    self.assertEqual(self.conn.execute(
+                        "SELECT starred FROM nav_track WHERE nav_key = ?", (key,),
+                    ).fetchone()[0], existing_star)
+                    states = self.success(self.post("preferences", {"scene": "", "keys": [key]}))["states"]
+                    self.assertEqual(states[key]["global"], [action])
 
     def test_global_feedback_syncs_stars_and_upstream_failure_keeps_local_feedback(self):
         key = self.keys["track"]
@@ -235,7 +334,7 @@ class InsightsAPITest(unittest.TestCase):
         status, _, worker = self.request("GET", "/sw.js")
         self.assertEqual(status, 200)
         self.assertIn(b'"/telemetry.js"', worker)
-        self.assertIn(b'"melo-shell-v7"', worker)
+        self.assertIn(b'"melo-shell-v8"', worker)
         root = Path(__file__).resolve().parents[1]
         with (root / "pyproject.toml").open("rb") as stream:
             data = tomllib.load(stream)["tool"]["setuptools"]["package-data"]["melo_vault"]

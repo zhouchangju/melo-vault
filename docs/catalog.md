@@ -61,7 +61,7 @@ Run the synthetic regression suite with `python3 -m unittest discover -v`.
 
 ## Private collections
 
-Use `melo collection list` to see your collections. The commands accept a collection name or ID. Name lookup folds case, Unicode width, and repeated spaces.
+Use `melo collection list` to see your collections. The commands accept a collection name or ID. Name lookup folds case, Unicode width, and repeated spaces. Names are unique within the configured Navidrome account. With no account configured, the command uses local collections. Existing collections without an account stay local.
 
 ```sh
 melo collection create '夜间' --description '晚上常听'
@@ -72,4 +72,4 @@ melo collection remove '睡前' qq:example
 melo collection delete '睡前'
 ```
 
-Adding a recording through another catalog alias updates its note and keeps its original addition time. Deleting a collection removes its membership records. Use the global `--json` flag before `collection` for machine-readable output.
+The player counts each currently visible recording once. Playing a large collection loads a window of up to 500 playable recordings containing your selection. Adding a recording through another catalog alias updates its note and keeps its original addition time. Deleting a collection removes its membership records. Use the global `--json` flag before `collection` for machine-readable output.

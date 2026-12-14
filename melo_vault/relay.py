@@ -53,6 +53,7 @@ _WEB = Path(__file__).with_name("web")
 _SESSION = "melo_relay_session"
 _SESSION_TTL = 12 * 60 * 60
 _MAX_BODY = 64 * 1024
+_MAX_TRANSPORT_BODY = 512 * 1024
 _PLAYABLE_LIMIT = 100
 _LOGIN_ATTEMPTS = 8
 _TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
@@ -482,7 +483,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         operation = operations.get((method, path))
         if operation is None:
             raise RequestError(404, "请求地址不存在")
-        body = self._body() if method == "POST" else {}
+        max_bytes = _MAX_TRANSPORT_BODY if path == "/api/transport" else _MAX_BODY
+        body = self._body(max_bytes=max_bytes) if method == "POST" else {}
         if method == "POST" and not self.server.sessions.authorized(token, self.host):
             raise RequestError(401, "请先登录")
         with closing(db.connect(self.server.home)) as conn:
@@ -513,7 +515,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         age = _SESSION_TTL if token else 0
         return {"Set-Cookie": f"{_SESSION}={token}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict{secure}"}
 
-    def _body(self):
+    def _body(self, *, max_bytes=_MAX_BODY):
         if self.headers.get_all("Transfer-Encoding"):
             raise RequestError(400, "请求编码无效")
         if len(self.headers.get_all("Content-Type", [])) != 1 or self.headers.get_content_type() != "application/json":
@@ -522,7 +524,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
             raise RequestError(400, "请求长度无效")
         length = int(lengths[0])
-        if length > _MAX_BODY:
+        if length > max_bytes:
             raise RequestError(413, "请求内容过长")
         try:
             raw = self.rfile.read(length)
@@ -635,7 +637,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             spec = _resolved_mix_spec(conn, raw)
             spec["limit"] = min(limit, spec["limit"])
             spec["playable_only"] = playable_only or spec["playable_only"]
-            result = mixes.generate(conn, spec, tracks=tracks)
+            client = self.server.client
+            result = mixes.generate(conn, spec, tracks=tracks, server_key=client.server_key if client else None)
         except RequestError:
             raise
         except ValueError as error:
@@ -735,7 +738,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         with self.server.star_lock if sync_star else nullcontext():
             with db.transaction(conn):
                 track = self._feedback_tracks(conn, [key])[key]
-                options = {}
+                options = {"server_key": client.server_key if client else ""}
                 if enabled is not None:
                     options["enabled"] = enabled
                 if track["qq_mid"] is not None:
@@ -754,8 +757,17 @@ class RelayHandler(BaseHTTPRequestHandler):
         return {"ok": True}
 
     def _sync_star(self, conn, client, track, *, starred):
+        from .navidrome import _get_song
+
+        nav_id = track["nav_id"]
+        recording = catalog.publication_recordings(conn, client.server_key, (nav_id,)).get(nav_id)
+        if recording is None or recording["nav_key"] != track["nav_key"]:
+            return
         try:
-            client.call("star" if starred else "unstar", id=track["nav_id"])
+            song = _get_song(client, nav_id, expected=recording, allow_retired=True)
+            if song is None or not catalog.publication_identity_matches(recording, song):
+                return
+            client.call("star" if starred else "unstar", id=nav_id)
         except (OSError, ValueError):
             return
         with db.transaction(conn):
@@ -804,14 +816,15 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _insights(self, conn, body):
         client = self.server.client
+        server_key = client.server_key if client else ""
         with db.transaction(conn, write=False):
-            tracks = catalog.account_recordings(conn, client.server_key if client else "")
+            tracks = catalog.account_recordings(conn, server_key)
             rows = self._catalog(conn, tracks=tracks)
             stats = self._recording_stats(conn, {track["key"]: track for track in tracks})
             items = [row | stats[key] for key, row in rows.items()]
             annotated = self._active_annotations(conn, {track["key"]: track for track in tracks})
-            profile = telemetry.profile(conn, client.server_key if client else "")
-            folders = collections.list_collections(conn)
+            profile = telemetry.profile(conn, server_key)
+            folders = collections.list_collections(conn, server_key=server_key, tracks=tracks)
 
         def recency(row):
             return -datetime.fromisoformat(row["last_played"]).timestamp() if row["last_played"] else float("inf")
@@ -844,7 +857,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             tracks = {row["key"]: row for row in requested.values()}
             stats = self._recording_stats(conn, tracks)
             notes = self._active_annotations(conn, tracks)
-            memberships = collections.track_memberships(conn, tracks)
+            client = self.server.client
+            memberships = collections.track_memberships(conn, tracks, server_key=client.server_key if client else "")
             return {"meta": {
                 key: stats[row["key"]] | {
                     "annotations": notes.get(row["key"], []),
@@ -880,7 +894,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                 raise RequestError(422, "无法保存标注，请检查标签或备注") from None
 
     def _list_collections(self, conn, body):
-        return {"collections": collections.list_collections(conn)}
+        client = self.server.client
+        server_key = client.server_key if client else ""
+        with db.transaction(conn, write=False):
+            tracks = catalog.account_recordings(conn, server_key)
+            return {"collections": collections.list_collections(conn, server_key=server_key, tracks=tracks)}
 
     def _change_collection(self, conn, body):
         action = text(body, "action", 16)
@@ -895,21 +913,21 @@ class RelayHandler(BaseHTTPRequestHandler):
         with db.transaction(conn):
             collection_id = text(body, "collection_id", 200) if "collection_id" in required else None
             if collection_id is not None:
-                self._get_collection(conn, collection_id)
+                self._get_collection(conn, collection_id, server_key=server_key)
             try:
                 if action in ("create", "rename"):
                     name = text(body, "name", 200)
                     description = {"description": text(body, "description", 1000, empty=True)} if "description" in fields else {}
                     if action == "create":
-                        result = collections.create(conn, name, **description)
+                        result = collections.create(conn, name, server_key=server_key, **description)
                     else:
-                        result = collections.rename(conn, collection_id, name, **description)
+                        result = collections.rename(conn, collection_id, name, server_key=server_key, **description)
                     if result["items"]:
-                        tracks = catalog.account_recordings(conn, server_key)
-                        aliases = catalog.recording_aliases(conn, tracks)
-                        result["items"] = [entry for entry in result["items"] if entry["track_key"] in aliases]
+                        entries = self._collection_entries(conn, result, server_key)
+                        result["items"] = [entry for _, entry in entries.values()]
+                        result["track_count"] = len(entries)
                 elif action == "delete":
-                    result = collections.delete(conn, collection_id)
+                    result = collections.delete(conn, collection_id, server_key=server_key)
                 else:
                     key = text(body, "key", 256)
                     self._feedback_tracks(conn, [key], account_only=True)
@@ -924,25 +942,32 @@ class RelayHandler(BaseHTTPRequestHandler):
                 raise RequestError(422, "无法更新收藏夹，请检查名称或内容") from None
             return result | self._list_collections(conn, {})
 
-    def _get_collection(self, conn, collection_id):
+    def _get_collection(self, conn, collection_id, *, server_key):
         try:
-            return collections.get(conn, collection_id)
+            return collections.get(conn, collection_id, server_key=server_key)
         except ValueError:
             raise RequestError(404, "找不到收藏夹") from None
+
+    def _collection_entries(self, conn, folder, server_key):
+        tracks = catalog.account_recordings(conn, server_key)
+        aliases = catalog.recording_aliases(conn, tracks)
+        entries = {}
+        for entry in folder["items"]:
+            if (track := aliases.get(entry["track_key"])) is not None:
+                entries.setdefault(track["key"], (track, entry))
+        return entries
 
     def _collection_tracks(self, conn, body):
         if body.keys() != {"collection_id"}:
             raise RequestError(400, "请提供收藏夹标识")
         collection_id = text(body, "collection_id", 200)
         client = self.server.client
+        server_key = client.server_key if client else ""
         with db.transaction(conn, write=False):
-            folder = self._get_collection(conn, collection_id)
-            tracks = catalog.account_recordings(conn, client.server_key if client else "")
-            aliases = catalog.recording_aliases(conn, tracks)
-            entries = {}
-            for entry in folder.pop("items"):
-                if (track := aliases.get(entry["track_key"])) is not None:
-                    entries.setdefault(track["key"], (track, entry))
+            folder = self._get_collection(conn, collection_id, server_key=server_key)
+            entries = self._collection_entries(conn, folder, server_key)
+            del folder["items"]
+            folder["track_count"] = len(entries)
             roster = {key: track for key, (track, _) in entries.items()}
             rows = self._catalog(conn, tracks=roster.values())
             stats = self._recording_stats(conn, roster)

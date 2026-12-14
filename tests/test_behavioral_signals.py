@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from melo_vault import catalog, collections, db, listening, mixes, organize, telemetry
+from melo_vault.nav_transport import configured_account
 from tests.test_catalog import child, snapshot, song
 
 NOW = datetime(2026, 3, 10, 23, tzinfo=UTC)
@@ -20,7 +21,12 @@ class BehavioralSignalsTest(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())) / "home"
         self.conn = self.enterContext(closing(db.connect(self.home)))
-        self.server = "synthetic"
+        config = self.home / "navidrome.json"
+        config.touch(mode=0o600)
+        config.write_text(json.dumps({
+            "url": "http://127.0.0.1:1", "username": "test", "password_file": "unused",
+        }))
+        self.server = configured_account(self.home).server_key
         catalog.sync_tracks(self.conn, self.server, [
             child("nav-a", title="甲", duration=100, playCount=4, path="/private/fixture-a.flac"),
             child("nav-b", title="乙", artist="另一位歌手", duration=100),
@@ -53,8 +59,10 @@ class BehavioralSignalsTest(unittest.TestCase):
         return result.stdout
 
     def add_collection(self, name, **kwargs):
-        entry = collections.create(self.conn, name, **kwargs)
-        collections.add_track(self.conn, entry["collection_id"], self.a, note="/private/collection-note")
+        entry = collections.create(self.conn, name, server_key=self.server, **kwargs)
+        collections.add_track(
+            self.conn, entry["collection_id"], self.a, note="/private/collection-note", server_key=self.server,
+        )
 
     def test_online_counts_take_maximum_and_add_offline(self):
         self.record(*(self.event(f"online-{i}") for i in range(3)),
@@ -127,11 +135,11 @@ class BehavioralSignalsTest(unittest.TestCase):
                                scene="写代码", local_hour=23, offline=True, source="offline",
                                repeat_count=1, seek_back_count=2, lyrics_opened=True))
         self.add_collection("粤语", description="/private/collection-description")
-        mixes.feedback(self.conn, self.a, "like", note="/private/feedback-note")
+        mixes.feedback(self.conn, self.a, "like", note="/private/feedback-note", server_key=self.server)
         qq = self.home / "qq.json"
         qq.write_text(json.dumps(snapshot(songs=[song("linked", title="甲")]), ensure_ascii=False))
         catalog.import_qq(self.conn, qq)
-        mixes.feedback(self.conn, "qq:linked", "fit", scene="写代码")
+        mixes.feedback(self.conn, "qq:linked", "fit", scene="写代码", server_key=self.server)
         raw = self.cli("context", "--scene", "写代码")
         for private in ('"path"', "/private/", "nav_id", "nav-a", "synthetic-credential", "private-event", "col_"):
             self.assertNotIn(private, raw)
@@ -160,3 +168,38 @@ class BehavioralSignalsTest(unittest.TestCase):
         self.assertEqual(classified["items"][0]["labels"], direct)
         self.assertEqual(self.mix(labels=["粤语"])["items"][0]["key"], self.a)
         self.assertIn("个人收藏集分类 · 写代码，可能适合", self.rows(scene="写代码")[self.a]["reasons"])
+
+    def test_qq_only_telemetry_follows_active_account_in_mixes_and_context(self):
+        qq = self.home / "qq.json"
+        qq.write_text(json.dumps(snapshot(songs=[song("unlinked", title="No local recording")])))
+        catalog.import_qq(self.conn, qq)
+        key = "qq:unlinked"
+        track, = [row for row in catalog.tracks(self.conn) if row["key"] == key]
+        self.assertIsNone(track["server_key"])
+        self.record(self.event("qq-only", key=key))
+        spec = {"exclude_recent_days": 2}
+        self.assertEqual(mixes.generate(self.conn, spec, tracks=[track], now=NOW)["items"], [])
+        self.assertEqual(telemetry.record_batch(
+            self.conn, "other", [self.event("foreign", key=key, listened_ms=0, end_reason="select_other")],
+        )["recorded"], 1)
+        for server_key, expected in ((self.server, []), ("other", [key]), (None, [key])):
+            with self.subTest(server_key=server_key):
+                result = mixes.generate(self.conn, spec, tracks=[track], now=NOW, server_key=server_key)
+                self.assertEqual([item["key"] for item in result["items"]], expected)
+        rows = {row["key"]: row for row in json.loads(self.cli("context"))["items"]}
+        self.assertEqual(rows[key]["play_count"], 1)
+        self.assertEqual(rows[key]["behavior"]["sessions"], 1)
+        self.assertEqual(rows[key]["behavior"]["quick_skips"], 0)
+
+    def test_collection_labels_for_shared_qq_tracks_follow_account(self):
+        qq = self.home / "qq.json"
+        qq.write_text(json.dumps(snapshot(songs=[song("unlinked", title="No local recording")])))
+        catalog.import_qq(self.conn, qq)
+        key = "qq:unlinked"
+        collections.create(self.conn, "粤语", server_key="other")
+        collections.add_track(self.conn, "粤语", key, server_key="other")
+        self.assertEqual(mixes.generate(self.conn, {"labels": ["粤语"]}, server_key=self.server)["items"], [])
+        self.assertEqual([row["key"] for row in mixes.generate(
+            self.conn, {"labels": ["粤语"]}, server_key="other",
+        )["items"]], [key])
+        self.assertEqual(json.loads(self.cli("classify", "--tag", "粤语"))["items"], [])

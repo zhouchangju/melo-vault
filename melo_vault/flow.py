@@ -148,11 +148,11 @@ def _check_selection_feedback(conn, tracks, scene):
             raise ValueError(f"选曲 {track['key']} 已被当前负反馈排除")
 
 
-def _rule_roster(conn, name, source, spec, *, playable, library):
+def _rule_roster(conn, name, source, spec, *, playable, library, server_key):
     spec = MixSpec.validate(spec).json()
     if playable:
         spec["playable_only"] = True
-    result = mixes.generate(conn, spec, tracks=library)
+    result = mixes.generate(conn, spec, tracks=library, server_key=server_key)
     items = [
         {field: row[field] for field in ("key", "title", "artists", "album", "duration", "playable", "reasons")}
         for row in result["items"]
@@ -234,7 +234,9 @@ def _curate_command(args, conn):
             source, spec = "spec", mixes._read_spec(args.spec)
         else:
             source, spec = "saved", mixes.load(conn, name)
-        result = _rule_roster(conn, name, source, spec, playable=args.playable, library=library)
+        result = _rule_roster(
+            conn, name, source, spec, playable=args.playable, library=library, server_key=args.server_key,
+        )
     if args.apply and result["playable_count"]:
         try:
             client = navidrome.Client.from_home(args.home)
@@ -315,8 +317,11 @@ def _refresh_command(args, conn):
     playlists = []
     for name, spec in rules:
         try:
-            library = catalog.tracks(conn, server_key=client.server_key if client else None)
-            result = _rule_roster(conn, name, "saved", spec, playable=args.playable, library=library)
+            server_key = client.server_key if client else None
+            library = catalog.tracks(conn, server_key=server_key)
+            result = _rule_roster(
+                conn, name, "saved", spec, playable=args.playable, library=library, server_key=server_key,
+            )
         except ValueError as error:
             playlists.append({
                 "name": name, "status": "partial", "items": [], "warnings": [str(error)],

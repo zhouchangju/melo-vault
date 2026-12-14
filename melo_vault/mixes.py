@@ -51,9 +51,9 @@ def _keys(track):
     return tuple(dict.fromkeys(key for key in (track["key"], track["nav_key"]) if key))
 
 
-def _resolve_track(conn, key):
+def _resolve_track(conn, key, *, server_key=None):
     key = require_text(key, "曲目标识")
-    tracks = catalog.tracks(conn)
+    tracks = catalog.tracks(conn, server_key=server_key)
     for track in tracks:
         if key in _keys(track):
             return track
@@ -117,7 +117,9 @@ def names(conn) -> list[str]:
     return [row["name"] for row in conn.execute("SELECT name FROM mix_saved ORDER BY name")]
 
 
-def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, track=None) -> dict:
+def feedback(
+    conn, key, action, *, scene="", note="", days=None, enabled=None, track=None, server_key="",
+) -> dict:
     """Record feedback for one recording and scene, or explicitly set or remove an action."""
     if not isinstance(action, str) or action not in (*_ACTION_SLOT, "reset"):
         raise ValueError("反馈动作需要 like、dislike、snooze、skip、fit、avoid 或 reset")
@@ -134,7 +136,7 @@ def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, t
     with transaction(conn):
         scoped_track = track is not None
         if track is None:
-            track = _resolve_track(conn, key)
+            track = _resolve_track(conn, key, server_key=server_key or None)
         now = datetime.now(UTC)
         expires = (now + timedelta(days=days)).isoformat() if days is not None else None
         aliases = _keys(track)
@@ -172,6 +174,7 @@ def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, t
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS mix_feedback_history (
                     event_id INTEGER PRIMARY KEY,
+                    server_key TEXT NOT NULL DEFAULT '',
                     track_key TEXT NOT NULL,
                     scene TEXT NOT NULL,
                     action TEXT NOT NULL,
@@ -181,11 +184,14 @@ def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, t
                     expires_at TEXT
                 )
             """)
+            if _history_scope(conn) != "server_key":
+                conn.execute("ALTER TABLE mix_feedback_history ADD COLUMN server_key TEXT NOT NULL DEFAULT ''")
             active = enabled is not False and action != "reset"
             conn.execute("""
-                INSERT INTO mix_feedback_history (track_key, scene, action, enabled, note, recorded_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (target, scene, action, active, note, now.isoformat(), expires if active else None))
+                INSERT INTO mix_feedback_history (
+                    server_key, track_key, scene, action, enabled, note, recorded_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (server_key, target, scene, action, active, note, now.isoformat(), expires if active else None))
     if enabled is False:
         return {"ok": True, "removed": True}
     if enabled is True:
@@ -196,31 +202,47 @@ def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, t
     }
 
 
-def feedback_history(conn, key=None, *, limit=100) -> list[dict]:
+def _history_scope(conn):
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(mix_feedback_history)")}
+    if columns:
+        return "server_key" if "server_key" in columns else "''"
+    return None
+
+
+def feedback_history(conn, key=None, *, server_key=None, limit=100) -> list[dict]:
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("反馈历史条数必须在 1 到 1000 之间")
     with transaction(conn, write=False):
-        if not _table_exists(conn, "mix_feedback_history"):
+        scope = _history_scope(conn)
+        if scope is None:
             return []
-        query = "SELECT * FROM mix_feedback_history"
-        params = ()
+        query = f"""
+            SELECT event_id, track_key, scene, action, enabled, note, recorded_at, expires_at
+            FROM mix_feedback_history WHERE {scope} = ?
+        """
+        params = (server_key or "",)
         if key is not None:
             key = require_text(key, "曲目标识")
-            aliases = catalog.recording_aliases(conn, catalog.tracks(conn))
+            aliases = catalog.recording_aliases(conn, catalog.tracks(conn, server_key=server_key or None))
             track = aliases.get(key)
             if track is None:
                 track = next((row for row in aliases.values() if row["qq_mid"] == key), None)
             matching = tuple(alias for alias, row in aliases.items() if row is track) if track else (key,)
-            query += f" WHERE track_key IN ({', '.join('?' for _ in matching)})"
-            params = matching
+            query += f" AND track_key IN ({', '.join('?' for _ in matching)})"
+            params += matching
         rows = conn.execute(query + " ORDER BY event_id DESC LIMIT ?", (*params, limit))
         return [dict(row) | {"enabled": bool(row["enabled"])} for row in rows]
 
 
-def feedback_history_counts(conn) -> dict[str, int]:
-    if not _table_exists(conn, "mix_feedback_history"):
-        return {}
-    return dict(conn.execute("SELECT track_key, COUNT(*) FROM mix_feedback_history GROUP BY track_key"))
+def feedback_history_counts(conn, *, server_key=None) -> dict[str, int]:
+    with transaction(conn, write=False):
+        scope = _history_scope(conn)
+        if scope is None:
+            return {}
+        return dict(conn.execute(
+            f"SELECT track_key, COUNT(*) FROM mix_feedback_history WHERE {scope} = ? GROUP BY track_key",
+            (server_key or "",),
+        ))
 
 
 def annotate(conn, key, *, tags=None, scene="", note="") -> dict:
@@ -369,11 +391,16 @@ def _signals(conn, tracks):
     }
 
 
-def _telemetry_signals(conn, tracks):
-    return {
-        server: telemetry.signals(conn, server)
-        for server in sorted({track["server_key"] for track in tracks if track["server_key"]})
-    }
+def _evidence_server(conn, track_servers, server_key):
+    if server_key is not None:
+        return server_key
+    if len(track_servers) == 1:
+        return next(iter(track_servers))
+    if _table_exists(conn, "telemetry_session"):
+        rows = conn.execute("SELECT DISTINCT server_key FROM telemetry_session LIMIT 2").fetchall()
+        if len(rows) == 1:
+            return rows[0]["server_key"]
+    return ""
 
 
 @dataclass
@@ -762,11 +789,15 @@ def _select(candidates, evidence, cues, spec):
     return selected, total, phase_evidence
 
 
-def collect_evidence(conn, tracks, spec, now):
+def collect_evidence(conn, tracks, spec, now, *, server_key=None):
+    track_servers = {track["server_key"] for track in tracks if track["server_key"] is not None}
+    server_key = _evidence_server(conn, track_servers, server_key)
     signals = _signals(conn, tracks)
-    telemetry_signals = _telemetry_signals(conn, tracks)
-    user_collections = collections.track_memberships(conn, tracks)
-    history_counts = feedback_history_counts(conn)
+    telemetry_signals = {
+        server: telemetry.signals(conn, server) for server in (track_servers | {server_key}) if server
+    }
+    user_collections = collections.track_memberships(conn, tracks, server_key=server_key)
+    history_counts = feedback_history_counts(conn, server_key=server_key)
     feedback_rows = _feedback_rows(conn)
     annotation_rows = _annotation_rows(conn, now)
     suggested = organize.suggestions(conn)
@@ -774,7 +805,7 @@ def collect_evidence(conn, tracks, spec, now):
     return {
         track["key"]: Evidence.collect(
             track, signals, feedback_rows, annotation_rows, spec, now, suggested, audio,
-            tel=telemetry_signals.get(track["server_key"], {}).get(track["key"], {}),
+            tel=telemetry_signals.get(track["server_key"] or server_key, {}).get(track["key"], {}),
             collection_names=tuple(row["name"] for row in user_collections.get(track["key"], ())),
             history_counts=history_counts,
         )
@@ -782,7 +813,7 @@ def collect_evidence(conn, tracks, spec, now):
     }
 
 
-def generate(conn, spec, *, now=None, tracks=None) -> dict:
+def generate(conn, spec, *, now=None, tracks=None, server_key=None) -> dict:
     """Apply rules, rank recordings with local evidence, and explain the results."""
     spec = MixSpec.validate(spec)
     local_now = datetime.now().astimezone() if now is None else now
@@ -793,12 +824,12 @@ def generate(conn, spec, *, now=None, tracks=None) -> dict:
     current_bucket = telemetry.time_bucket(local_hour) if spec.mode != "random" else None
     with transaction(conn, write=False):
         if tracks is None:
-            tracks = catalog.tracks(conn)
+            tracks = catalog.tracks(conn, server_key=server_key)
         filter_year = spec.year_from is not None or spec.year_to is not None
         if filter_year and not any(track["year"] is not None for track in tracks):
             raise ValueError(NO_RECORDING_YEARS)
         playlists = _resolve_playlists(conn, spec)
-        evidence = collect_evidence(conn, tracks, spec, now)
+        evidence = collect_evidence(conn, tracks, spec, now, server_key=server_key)
     profile = _profile(evidence.values(), spec.scene)
     rotating = spec.mode in {"discover", "old", "random"}
     seed = spec.seed or (now.date().isoformat() if rotating else "")
@@ -933,7 +964,7 @@ def _mix_command(args, conn):
         spec["playable_only"] = True
     if args.limit is not None:
         spec["limit"] = args.limit
-    result = generate(conn, spec, tracks=tracks)
+    result = generate(conn, spec, tracks=tracks, server_key=args.server_key)
     if args.save is not None:
         result["saved"] = save(conn, args.save, result["spec"])["name"]
     return result
@@ -1004,12 +1035,15 @@ def register(subparsers) -> None:
     command(commands, "show", "查看规则", lambda args, conn: load(conn, args.name),
             lambda result: json.dumps(result, ensure_ascii=False, indent=2)).add_argument("name")
     command(commands, "run", "重新选歌", lambda args, conn: generate(
-        conn, load(conn, args.name), tracks=catalog.tracks(conn, server_key=args.server_key),
+        conn, load(conn, args.name), server_key=args.server_key,
     ), _render_mix).add_argument("name")
 
     entry = command(
         subparsers, "feedback", "记录曲目偏好",
-        lambda args, conn: feedback(conn, args.key, args.action, scene=args.scene, note=args.note, days=args.days),
+        lambda args, conn: feedback(
+            conn, args.key, args.action, scene=args.scene, note=args.note, days=args.days,
+            server_key=args.server_key or "",
+        ),
         lambda result: f"已记录反馈 · {result['key']} · {result['action']}",
     )
     entry.add_argument("key")

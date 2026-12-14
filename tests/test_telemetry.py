@@ -10,7 +10,7 @@ from pathlib import Path
 
 from melo_vault import catalog, db, mixes, telemetry
 from melo_vault.nav_transport import configured_account
-from tests.test_catalog import child, snapshot
+from tests.test_catalog import child, snapshot, song
 
 
 class TelemetryTest(unittest.TestCase):
@@ -90,6 +90,55 @@ class TelemetryTest(unittest.TestCase):
             self.assertNotIn(private, rows[0])
         self.assertEqual(telemetry.signals(self.conn, "other"), {})
         self.assertEqual(self.record(self.event("wrong-id", nav_id="foreign"))["skipped"], 1)
+
+    def test_event_ids_deduplicate_per_account_for_the_same_qq_recording(self):
+        qq = self.home / "qq.json"
+        qq.write_text(json.dumps(snapshot(songs=[song("unlinked", title="No local recording")])))
+        catalog.import_qq(self.conn, qq)
+        event = self.event(track_key="qq:unlinked")
+        for server_key in (self.server, "other"):
+            self.assertEqual(telemetry.record_batch(self.conn, server_key, [event]),
+                             {"recorded": 1, "duplicate": 0, "skipped": 0})
+            self.assertEqual(telemetry.record_batch(self.conn, server_key, [event]),
+                             {"recorded": 0, "duplicate": 1, "skipped": 0})
+            self.assertEqual(telemetry.profile(self.conn, server_key)["sessions"], 1)
+
+    def test_long_navidrome_identifiers(self):
+        for size in (201, 512):
+            nav_id = "x" * size
+            catalog.sync_tracks(self.conn, self.server, [child(nav_id, title=str(size))])
+            track = next(row for row in catalog.tracks(self.conn) if row["nav_id"] == nav_id)
+            self.assertEqual(self.record(self.event(str(size), track_key=track["key"], nav_id=nav_id))["recorded"], 1)
+        with self.assertRaises(ValueError):
+            self.record(self.event("too-long", nav_id="x" * 513))
+
+    def test_old_telemetry_table_preserves_rows_when_the_key_is_migrated(self):
+        with db.transaction(self.conn):
+            self.conn.execute("""
+                CREATE TABLE telemetry_session (
+                    event_id TEXT PRIMARY KEY, server_key TEXT NOT NULL, track_key TEXT NOT NULL, nav_id TEXT,
+                    started_at TEXT NOT NULL, ended_at TEXT NOT NULL, listened_ms INTEGER NOT NULL,
+                    duration_ms INTEGER, end_reason TEXT NOT NULL, source TEXT NOT NULL, scene TEXT NOT NULL,
+                    device TEXT NOT NULL, offline INTEGER NOT NULL, repeat_count INTEGER NOT NULL,
+                    seek_back_count INTEGER NOT NULL, lyrics_opened INTEGER NOT NULL,
+                    local_hour INTEGER, local_weekday INTEGER, recorded_at TEXT NOT NULL
+                )
+            """)
+            self.conn.execute("""
+                CREATE INDEX telemetry_session_server_time ON telemetry_session (server_key, ended_at)
+            """)
+            stamp = "2026-12-08T12:00:00+00:00"
+            self.conn.execute("""
+                INSERT INTO telemetry_session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, ("first", self.server, self.key, "nav-a", stamp, stamp, 500, 1000, "pause_exit", "catalog",
+                  "", "", 0, 0, 0, 0, None, None, stamp))
+        before = telemetry.recent_sessions(self.conn, self.server)
+        catalog.sync_tracks(self.conn, "other", [child("foreign", title="Other")])
+        foreign, = catalog.tracks(self.conn, server_key="other")
+        event = self.event(track_key=foreign["key"])
+        self.assertEqual(telemetry.record_batch(self.conn, "other", [event])["recorded"], 1)
+        self.assertEqual(telemetry.recent_sessions(self.conn, self.server), before)
+        self.assertEqual(self.record(self.event())["duplicate"], 1)
 
     def test_recordings_follow_rebinds_and_qq_links(self):
         self.assertEqual(self.record(self.event(nav_id="nav-a"))["recorded"], 1)
@@ -176,3 +225,32 @@ class TelemetryTest(unittest.TestCase):
         self.assertEqual(mixes.feedback_history_counts(self.conn), {self.key: 5})
         self.assertEqual(mixes.feedback_history(self.conn, self.key, limit=1), rows[:1])
         self.assertEqual(mixes.feedback_history(self.conn, "nav:unknown"), [])
+
+    def test_history_remains_scoped_for_shared_qq_keys_after_legacy_migration(self):
+        qq = self.home / "qq.json"
+        qq.write_text(json.dumps(snapshot(songs=[song("unlinked", title="No local recording")])))
+        catalog.import_qq(self.conn, qq)
+        key = "qq:unlinked"
+        with db.transaction(self.conn):
+            self.conn.execute("""
+                CREATE TABLE mix_feedback_history (
+                    event_id INTEGER PRIMARY KEY, track_key TEXT NOT NULL, scene TEXT NOT NULL,
+                    action TEXT NOT NULL, enabled INTEGER NOT NULL, note TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL, expires_at TEXT
+                )
+            """)
+            self.conn.execute("""
+                INSERT INTO mix_feedback_history VALUES (1, ?, '', 'like', 1, 'Local', 'then', NULL)
+            """, (key,))
+        before = mixes.feedback_history(self.conn, key)
+        self.assertEqual(mixes.feedback_history(self.conn, key, server_key=self.server), [])
+        for account, note in ((self.server, "First"), ("other", "Second"), ("other", "Third")):
+            mixes.feedback(self.conn, key, "fit", scene="coding", note=note, server_key=account)
+        self.assertEqual(mixes.feedback_history(self.conn, key), before)
+        self.assertEqual(mixes.feedback_history_counts(self.conn), {key: 1})
+        self.assertEqual(mixes.feedback_history_counts(self.conn, server_key=self.server), {key: 1})
+        self.assertEqual(mixes.feedback_history_counts(self.conn, server_key="other"), {key: 2})
+        self.assertEqual([row["note"] for row in mixes.feedback_history(self.conn, key, server_key=self.server)],
+                         ["First"])
+        self.assertEqual([row["note"] for row in mixes.feedback_history(self.conn, server_key="other")],
+                         ["Third", "Second"])

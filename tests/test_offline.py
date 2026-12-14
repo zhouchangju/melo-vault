@@ -118,6 +118,60 @@ class OfflineBrowserTest(BrowserFixture):
           a.dispatchEvent(new Event('ended'));
         }}""")
 
+    def test_telemetry_retries_transient_batches_and_drops_only_permanent_rejections(self):
+        page = self.page(self.chromium, "Desktop Chrome", service_workers="block")
+        status = 429
+        batches = []
+        accepted = {}
+
+        def respond(route):
+            events = route.request.post_data_json["events"]
+            batches.append([event["track_key"] for event in events])
+            if status:
+                route.fulfill(status=status, json={"error": "Retry later"})
+            elif len(events) > 2:
+                route.fulfill(status=413, json={"error": "Split this batch"})
+            elif any(event["track_key"] == "qq:poison" for event in events):
+                route.fulfill(status=400, json={"error": "Invalid session"})
+            elif any(event["track_key"] == "qq:poison-422" for event in events):
+                route.fulfill(status=422, json={"error": "Invalid session"})
+            else:
+                accepted.update((event["track_key"], event) for event in events)
+                route.fulfill(json={"recorded": len(events), "duplicate": 0, "skipped": 0})
+
+        page.route("**/api/telemetry", respond)
+        page.evaluate("""async () => {
+          const telemetry = window.meloTelemetry;
+          const options = { signedIn: false, scope: "regression", requestFn: request };
+          await telemetry.flush(options);
+          const start = (key) => telemetry.start({ trackKey: "qq:" + key, scope: options.scope });
+          start("abandoned");
+          await telemetry.finish("select_other");
+          start("quick");
+          telemetry.setPlaying(true);
+          await telemetry.finish("select_other");
+          for (const key of ["poison", "poison-422", "good"]) {
+            start(key);
+            await telemetry.finish("completed");
+          }
+        }""")
+        flush = """() => window.meloTelemetry.flush({
+          signedIn: true, scope: "regression", requestFn: request,
+        })"""
+        self.assertEqual(page.evaluate(flush), 0)
+        self.assertEqual(len(batches), 1)
+        self.assertCountEqual(batches[0], ["qq:quick", "qq:poison", "qq:poison-422", "qq:good"])
+        status = None
+        self.assertEqual(page.evaluate(flush), 2)
+        self.assertEqual(set(accepted), {"qq:quick", "qq:good"})
+        self.assertEqual(accepted["qq:quick"]["end_reason"], "select_other")
+        self.assertLess(accepted["qq:quick"]["listened_ms"], 1000)
+        self.assertIn(["qq:poison"], batches)
+        self.assertIn(["qq:poison-422"], batches)
+        calls = len(batches)
+        self.assertEqual(page.evaluate(flush), 0)
+        self.assertEqual(len(batches), calls)
+
     def test_end_before_first_sound_and_blocked_autoplay_reuse_one_blob_without_worker(self):
         from playwright.sync_api import expect
 

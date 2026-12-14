@@ -2404,16 +2404,22 @@ function shuffled(items) {
   return order;
 }
 
+function boundedQueue(items, selectedIndex, limit = 500) {
+  const playable = items.filter((item) => item.playable);
+  const index = selectedIndex === undefined ? 0
+    : items.slice(0, selectedIndex).filter((item) => item.playable).length;
+  const start = Math.min(index, Math.max(0, playable.length - limit));
+  return { playable: playable.slice(start, start + limit), index: index - start };
+}
+
 function playProposal(proposedIndex, items = proposal.items, origin = {
   source: proposal.kind === "search" ? "search" : proposal.query?.nextView === "saved" ? "saved"
     : proposal.spec ? "mix" : "catalog",
   scene: proposal.scene,
 }) {
-  const playable = items.filter((item) => item.playable);
-  if (!playable.length) return;
-  const index = proposedIndex === undefined ? 0
-    : items.slice(0, proposedIndex).filter((item) => item.playable).length;
+  const { playable, index } = boundedQueue(items, proposedIndex);
   const item = playable[index];
+  if (!item) return;
   let order = playable;
   let start = index;
   if (state.shuffle) {

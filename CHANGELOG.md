@@ -16,6 +16,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Keep collections and feedback history scoped to the active account. Collection counts reflect the recordings shown.
+- Verify the live recording before syncing a like to Navidrome. Local feedback still saves when verification fails.
+- Keep valid offline sessions moving past rejected events. Deduplicate event IDs per account and retain immediate track switches after playback starts.
+- Start playback from any track in a large collection and include QQ-only listening sessions from the active account in mix evidence.
 - The player retries the same recording after a premature end. It keeps the verified audio ready if the browser requires a tap and cancels stale playback attempts on handoff.
 - Compatible iPhones and iPads can recover MP3 playback using temporary PCM audio decoded on the device. Cached files keep their original quality.
 
