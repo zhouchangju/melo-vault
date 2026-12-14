@@ -36,7 +36,12 @@ window.meloTelemetry = (() => {
     return a.queued_at - b.queued_at || a.event_id.localeCompare(b.event_id);
   }
 
+  function entryBytes(entry) {
+    return encoder.encode(JSON.stringify(entry.event)).length + 1;
+  }
+
   async function enqueue(entry) {
+    if (16 + entryBytes(entry) > maxBatchBytes) return;
     try {
       await withEvents("readwrite", (store) => {
         store.put(entry);
@@ -59,15 +64,21 @@ window.meloTelemetry = (() => {
     const entries = new Map(rows.map((entry) => [entry.event_id, entry]));
     for (const [id, entry] of memory) entries.set(id, entry);
     const ordered = [...entries.values()].filter((entry) => entry.scope === scope).sort(oldestFirst);
+    const oversized = [];
     const batch = [];
     let bytes = 16;
     for (const entry of ordered) {
+      const size = entryBytes(entry);
+      if (16 + size > maxBatchBytes) {
+        oversized.push(entry);
+        continue;
+      }
       if (batch.length >= batchSize) break;
-      const size = encoder.encode(JSON.stringify(entry.event)).length + 1;
       if (batch.length && bytes + size > maxBatchBytes) break;
       batch.push(entry);
       bytes += size;
     }
+    if (oversized.length) await removeBatch(oversized);
     return batch;
   }
 

@@ -202,14 +202,15 @@ def feedback(
         aliases = _keys(track)
         placeholders = ", ".join("?" for _ in aliases)
         _ensure_feedback_table(conn)
-        condition = f"server_key = ? AND track_key IN ({placeholders}) AND scene = ?"
+        scoped, scope_params = _scope_clause("server_key", scope)
+        condition = f"{scoped} AND track_key IN ({placeholders}) AND scene = ?"
         target = track["nav_key"] if scoped_track and track["nav_key"] else track["key"]
         if action == "reset":
-            changed = conn.execute(f"DELETE FROM mix_feedback WHERE {condition}", (scope, *aliases, scene)).rowcount
+            changed = conn.execute(f"DELETE FROM mix_feedback WHERE {condition}", (*scope_params, *aliases, scene)).rowcount
         else:
             slot = _ACTION_SLOT[action]
             condition += " AND slot = ?"
-            params = (scope, *aliases, scene, slot)
+            params = (*scope_params, *aliases, scene, slot)
             if enabled is not None:
                 rows = conn.execute(f"SELECT * FROM mix_feedback WHERE {condition}", params)
                 current = _active_feedback(rows, {scene}, now).get((scene, slot))
@@ -414,12 +415,13 @@ def _annotation_rows(conn, now, *, server_key=None, include_local=False):
     return rows
 
 
-def annotations(conn, key, *, scene=None, server_key=None) -> list[dict]:
+def annotations(conn, key, *, scene=None, server_key="") -> list[dict]:
     """List active and disabled annotations for this track and its aliases."""
     scene = canonical_scene(scene) if scene is not None else None
+    scope = server_key or ""
     with transaction(conn, write=False):
-        track = _resolve_track(conn, key, server_key=server_key or None)
-        rows = _annotation_rows(conn, datetime.now(UTC), server_key=server_key)
+        track = _resolve_track(conn, key, server_key=scope or None)
+        rows = _annotation_rows(conn, datetime.now(UTC), server_key=scope)
     entries = [
         entry for alias in _keys(track) for entry in rows[alias]
         if scene is None or scene == entry["scene"]
@@ -427,14 +429,15 @@ def annotations(conn, key, *, scene=None, server_key=None) -> list[dict]:
     return sorted(entries, key=lambda entry: entry["annotation_id"])
 
 
-def set_annotation_enabled(conn, key, annotation_id, *, enabled, server_key=None) -> dict:
+def set_annotation_enabled(conn, key, annotation_id, *, enabled, server_key="") -> dict:
     """Enable or disable one annotation without discarding its provenance."""
     if type(annotation_id) is not int or not 1 <= annotation_id <= 2**63 - 1 or type(enabled) is not bool:
         raise ValueError("需要有效的标注编号和启用状态")
+    scope = server_key or ""
     with transaction(conn):
-        track = _resolve_track(conn, key, server_key=server_key or None)
+        track = _resolve_track(conn, key, server_key=scope or None)
         now = datetime.now(UTC)
-        rows = _annotation_rows(conn, now, server_key=server_key)
+        rows = _annotation_rows(conn, now, server_key=scope)
         entry = next((
             entry for alias in _keys(track) for entry in rows[alias]
             if entry["annotation_id"] == annotation_id

@@ -367,6 +367,25 @@ class InsightsAPITest(unittest.TestCase):
         self.server.client = self.upstream
         owner_meta = self.success(self.post("track-meta", {"keys": [key]}))["meta"][key]
         self.assertEqual([row["annotation_id"] for row in owner_meta["annotations"]], [annotation_id])
+        self.assertEqual(mixes.annotations(self.conn, key), [])
+        with self.assertRaisesRegex(ValueError, "找不到此曲目的标注"):
+            mixes.set_annotation_enabled(self.conn, key, annotation_id, enabled=False)
+        self.assertEqual(len(mixes.annotations(self.conn, key, server_key=owner)), 1)
+
+        nav_key = self.keys["track"]
+        mixes.feedback(self.conn, nav_key, "like")
+        self.assertEqual(
+            self.success(self.post("preferences", {"keys": [nav_key], "scene": ""}))["states"][nav_key]["global"],
+            ["like"],
+        )
+        self.assertEqual(
+            self.success(self.post("feedback", {"key": nav_key, "action": "like", "enabled": False})),
+            {"ok": True, "removed": True},
+        )
+        self.assertEqual(
+            self.success(self.post("preferences", {"keys": [nav_key], "scene": ""}))["states"][nav_key]["global"],
+            [],
+        )
 
     def test_unconfigured_relay_mix_does_not_leak_another_accounts_collections_or_telemetry(self):
         owner = self.upstream.server_key
