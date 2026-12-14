@@ -20,6 +20,7 @@ def _memberships(track):
 
 
 def _context_row(track, evidence):
+    tel = evidence.telemetry
     return {
         field: track[field]
         for field in ("key", "title", "artists", "album", "year", "duration", "genre", "rating", "starred")
@@ -29,6 +30,15 @@ def _context_row(track, evidence):
         "play_count": evidence.plays if evidence.plays or track["play_count"] is not None else None,
         "last_played": evidence.last_played.isoformat() if evidence.last_played else None,
         "early_stops": evidence.early_stops,
+        "collections": list(evidence.collections),
+        "feedback_history_count": evidence.feedback_history_count,
+        "behavior": {
+            field: tel[field]
+            for field in (
+                "sessions", "online_plays", "offline_plays", "total_listened_ms", "completion_rate",
+                "quick_skips", "replays", "seek_backs", "lyrics_views", "time_buckets", "scene_plays",
+            )
+        } if tel.get("sessions") else None,
         "tags": sorted({row["tag"] for row in evidence.annotations if row["tag"]}),
         "classification": evidence.classification,
         "audio": evidence.audio,
@@ -53,7 +63,7 @@ def context_command(args, conn):
         warnings = []
         reasons = {}
         if spec is not None:
-            result = mixes.generate(conn, spec.json() | {"scene": scene}, now=now, tracks=library)
+            result = mixes.generate(conn, spec.json() | {"scene": scene}, now=now.astimezone(), tracks=library)
             reasons = {row["key"]: row["reasons"] for row in result["items"]}
             selected = list(reasons)
             warnings = result["warnings"]

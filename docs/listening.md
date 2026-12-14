@@ -39,9 +39,15 @@ melo listening sessions --limit 20
 melo --json listening profile
 ```
 
-These commands read sessions for the configured Navidrome account. Session ingestion uses `telemetry.record_batch`, which accepts up to 50 events at a time. The event ID makes a retry idempotent. A missing recording counts as skipped. An invalid event rejects the batch. The session list omits audio paths and upstream IDs.
+Both commands use the configured Navidrome account. `sessions` lists recent player sessions. `profile` summarizes total listening time, completion, active quick skips, replays, seeks backward, and lyric views. Sessions record the amount played, how playback ended, and the scene when supplied.
 
-A completed session counts as a play. Otherwise, it needs half the track duration or four minutes, whichever is shorter. A session with unknown duration needs 30 seconds. The profile counts online and offline plays and groups plays by the local hour and scene supplied with each session. Its average completion rate includes every session with a known positive duration.
+Offline sessions count after the device syncs its queued events. The sync protocol accepts up to 50 events per batch and uses stable event IDs so a retry can submit the same events safely. A missing recording counts as skipped. An invalid event rejects the batch. The session list omits audio paths and upstream IDs.
+
+A completed session counts as a play. Otherwise, it needs half the track duration or four minutes, whichever is shorter. A session with unknown duration needs 30 seconds. Completion rate averages the proportion listened across sessions with a known positive duration. An active next-track action or selection of a different track counts as a quick skip when it occurs before a quarter of the track or 30 seconds, whichever is shorter. With unknown duration, the threshold is 30 seconds.
+
+The profile groups qualifying plays by scene and the local hour saved with each session. The buckets are `morning` (06:00–11:59), `afternoon` (12:00–17:59), `evening` (18:00–22:59), and `late_night` (23:00–05:59). A session without a local hour cannot contribute to a time bucket.
+
+Mixes take the largest online play count reported by Navidrome, the plugin, or player sessions, then add qualifying offline plays. See [how these signals affect mix ranking](mixes.md#推荐依据和反馈).
 
 ## Verify with synthetic audio
 

@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Player session storage and the `melo listening sessions` and `melo listening profile` commands.
 - Private collections with the `melo collection` command, plus append-only mix feedback history.
+- Mixes use completion, replay, quick skips, scene, and time of day as ranking evidence. AI curation context includes session summaries, collection names, and feedback counts.
+- Collection names such as 写代码 and 粤语 contribute to track classification. Activity labels also inform scene ranking.
 - The companion search box now finds partial song titles, artist names and albums across the signed-in library. Combine terms with spaces, or enter a smart request to generate a mix.
 
 ### Fixed
