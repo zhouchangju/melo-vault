@@ -1,6 +1,7 @@
-"""Durable playback positions, ownership and Navidrome playback occurrences."""
+"""Durable relay sessions, playback positions, and Navidrome playback occurrences."""
 
 import json
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -76,11 +77,71 @@ class Playback:
 def initialize(conn):
     with db.transaction(conn):
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS relay_session (
+                token_hash TEXT PRIMARY KEY,
+                account TEXT NOT NULL,
+                host TEXT NOT NULL,
+                credential_fingerprint TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS relay_playback (
                 account TEXT PRIMARY KEY,
                 data TEXT NOT NULL
             )
         """)
+
+
+def create_session(conn, token_hash, account, host, credential_fingerprint, *, previous_hash="", limit=128):
+    with db.transaction(conn):
+        if previous_hash:
+            delete_session(conn, previous_hash, account, host)
+        count = conn.execute("SELECT COUNT(*) FROM relay_session").fetchone()[0]
+        if count >= limit:
+            conn.execute("""
+                DELETE FROM relay_session WHERE rowid IN (
+                    SELECT rowid FROM relay_session ORDER BY last_seen, rowid LIMIT ?
+                )
+            """, (count - limit + 1,))
+        now = time.time_ns()
+        conn.execute("""
+            INSERT INTO relay_session (token_hash, account, host, credential_fingerprint, created_at, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (token_hash, account, host, credential_fingerprint, now, now))
+
+
+def has_session(conn, token_hash, account, host, credential_fingerprint):
+    return conn.execute("""
+        SELECT 1 FROM relay_session
+        WHERE token_hash = ? AND account = ? AND host = ? AND credential_fingerprint = ?
+    """, (token_hash, account, host, credential_fingerprint)).fetchone() is not None
+
+
+def touch_session(conn, token_hash, account, host, credential_fingerprint):
+    with db.transaction(conn):
+        cursor = conn.execute("""
+            UPDATE relay_session SET last_seen = ?
+            WHERE token_hash = ? AND account = ? AND host = ? AND credential_fingerprint = ?
+        """, (time.time_ns(), token_hash, account, host, credential_fingerprint))
+        return cursor.rowcount > 0
+
+
+def delete_session(conn, token_hash, account, host):
+    with db.transaction(conn):
+        conn.execute(
+            "DELETE FROM relay_session WHERE token_hash = ? AND account = ? AND host = ?",
+            (token_hash, account, host),
+        )
+
+
+def clear_sessions(conn, *, keep_fingerprint=None):
+    with db.transaction(conn):
+        if keep_fingerprint is None:
+            conn.execute("DELETE FROM relay_session")
+        else:
+            conn.execute("DELETE FROM relay_session WHERE credential_fingerprint != ?", (keep_fingerprint,))
 
 
 def read(conn, account):

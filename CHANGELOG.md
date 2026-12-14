@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Companion login survives relay and browser restarts with persistent sessions and a sliding 400-day cookie. Use `melo relay rotate-password` to revoke all existing logins.
 - Player session storage and the `melo listening sessions` and `melo listening profile` commands.
 - Private collections with the `melo collection` command, plus append-only mix feedback history.
 - Mixes use completion, replay, quick skips, scene, and time of day as ranking evidence. AI curation context includes session summaries, collection names, and feedback counts.

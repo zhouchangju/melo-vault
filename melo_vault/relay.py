@@ -52,7 +52,7 @@ _STATIC = {
 }
 _WEB = Path(__file__).with_name("web")
 _SESSION = "melo_relay_session"
-_SESSION_TTL = 12 * 60 * 60
+_COOKIE_MAX_AGE = 400 * 24 * 60 * 60
 _MAX_BODY = 64 * 1024
 _MAX_TRANSPORT_BODY = 512 * 1024
 _PLAYABLE_LIMIT = 100
@@ -217,12 +217,16 @@ def _media_error():
 
 
 class Sessions:
-    def __init__(self, password_file):
+    def __init__(self, home, password_file, account):
+        self.home = home
         self.password_file = password_file
-        self.credential = self._read_credential()
-        if self.credential is None:
-            raise ValueError("无法读取私有听众口令文件")
-        self.tokens = {}
+        self.account = account
+        with closing(db.connect(self.home)) as conn, db.transaction(conn):
+            self.credential = self._read_credential()
+            if self.credential is None:
+                raise ValueError("无法读取私有听众口令文件")
+            relay_state.initialize(conn)
+            relay_state.clear_sessions(conn, keep_fingerprint=self.credential[2])
         self.failures = deque()
         self.lock = Lock()
 
@@ -230,55 +234,72 @@ class Sessions:
     def digest(value):
         return hashlib.sha256(value.encode("utf-8")).digest()
 
+    @staticmethod
+    def _fingerprint(digest, version):
+        return hashlib.sha256(json.dumps([digest.hex(), *version]).encode("ascii")).hexdigest()
+
     def _read_credential(self):
         try:
             password, version = _private_text(self.password_file, with_version=True)
         except (OSError, ValueError):
             return None
         if password:
-            return self.digest(password), version
+            digest = self.digest(password)
+            return digest, version, self._fingerprint(digest, version)
         return None
 
-    def _refresh(self):
-        credential = self._read_credential()
-        if credential != self.credential:
-            self.tokens.clear()
+    def _current_credential(self):
+        with self.lock:
+            credential = self._read_credential()
+            changed = credential != self.credential
             self.credential = credential
+        if changed:
+            with closing(db.connect(self.home)) as conn:
+                relay_state.clear_sessions(conn, keep_fingerprint=credential[2] if credential else None)
+        return credential
 
     def login(self, password, previous, host):
+        credential = self._current_credential()
+        if credential is None:
+            raise RequestError(401, "听众口令暂不可用")
+        now = time.monotonic()
         with self.lock:
-            self._refresh()
-            if self.credential is None:
-                raise RequestError(401, "听众口令暂不可用")
-            now = time.monotonic()
             while self.failures and self.failures[0] <= now - 60:
                 self.failures.popleft()
             if len(self.failures) >= _LOGIN_ATTEMPTS:
                 raise RequestError(429, "登录尝试过多，请稍后再试")
-            if not secrets.compare_digest(self.credential[0], self.digest(password)):
+            if not secrets.compare_digest(credential[0], self.digest(password)):
                 self.failures.append(now)
                 raise RequestError(401, "口令不正确")
-            self.tokens = {token: session for token, session in self.tokens.items() if session[1] > now}
-            self._remove(previous, host)
-            if len(self.tokens) >= 128:
-                del self.tokens[next(iter(self.tokens))]
-            token = secrets.token_urlsafe(32)
-            self.tokens[token] = (host, now + _SESSION_TTL)
-            return token
+        token = secrets.token_urlsafe(32)
+        with closing(db.connect(self.home)) as conn:
+            relay_state.create_session(
+                conn, self.digest(token).hex(), self.account, host, credential[2],
+                previous_hash=self.digest(previous).hex() if previous else "",
+            )
+        return token
 
     def authorized(self, token, host):
-        with self.lock:
-            self._refresh()
-            session = self.tokens.get(token)
-            return bool(session and session[0] == host and session[1] > time.monotonic())
+        credential = self._current_credential()
+        if credential is None or not token:
+            return False
+        with closing(db.connect(self.home)) as conn:
+            return relay_state.has_session(conn, self.digest(token).hex(), self.account, host, credential[2])
+
+    def renew(self, token, host, *, conn=None):
+        credential = self._current_credential()
+        if credential is None or not token:
+            return False
+        token_hash = self.digest(token).hex()
+        if conn is not None:
+            return relay_state.touch_session(conn, token_hash, self.account, host, credential[2])
+        with closing(db.connect(self.home)) as connection:
+            return relay_state.touch_session(connection, token_hash, self.account, host, credential[2])
 
     def logout(self, token, host):
-        with self.lock:
-            self._remove(token, host)
-
-    def _remove(self, token, host):
-        if token in self.tokens and self.tokens[token][0] == host:
-            del self.tokens[token]
+        if token:
+            with closing(db.connect(self.home)) as conn:
+                relay_state.delete_session(conn, self.digest(token).hex(), self.account, host)
 
 
 class RelayServer(ThreadingHTTPServer):
@@ -289,14 +310,12 @@ class RelayServer(ThreadingHTTPServer):
     def __init__(self, home, port):
         self.home = Path(home)
         self.stopping = Event()
-        with closing(db.connect(self.home)) as conn:
-            relay_state.initialize(conn)
-        self.sessions = Sessions(self.home / "listener.password")
         self.transport_lock = Lock()
         self.star_lock = Lock()
         self.client = self._client()
         identity = [self.client.server_key, self.client.username] if self.client else []
         self.account = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        self.sessions = Sessions(self.home, self.home / "listener.password", self.account)
         super().__init__(("127.0.0.1", port), RelayHandler)
         try:
             actual_port = self.server_port
@@ -497,16 +516,20 @@ class RelayHandler(BaseHTTPRequestHandler):
         body = self._body(max_bytes=max_bytes) if method == "POST" else {}
         if method == "POST" and not self.server.sessions.authorized(token, self.host):
             raise RequestError(401, "请先登录")
+        headers = {}
         with closing(db.connect(self.server.home)) as conn:
             if path == "/api/mix" and self.server.client is not None:
                 from . import listening
 
                 listening.catch_up(conn, self.server.home, self.server.client)
             result = operation(conn, body)
-        if path == "/api/home" and self.server.client is not None:
-            self._json(result, **{"X-Melo-Telemetry-Scope": self.server.account})
-        else:
-            self._json(result)
+            if path == "/api/home":
+                if not self.server.sessions.renew(token, self.host, conn=conn):
+                    raise RequestError(401, "请先登录")
+                headers.update(self._cookie(token))
+                if self.server.client is not None:
+                    headers["X-Melo-Telemetry-Scope"] = self.server.account
+        self._json(result, **headers)
 
     def _token(self):
         cookies = self.headers.get_all("Cookie", [])
@@ -522,7 +545,7 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _cookie(self, token):
         secure = "; Secure" if self.server.hosts[self.host] == "https" else ""
-        age = _SESSION_TTL if token else 0
+        age = _COOKIE_MAX_AGE if token else 0
         return {"Set-Cookie": f"{_SESSION}={token}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict{secure}"}
 
     def _body(self, *, max_bytes=_MAX_BODY):
@@ -1236,8 +1259,40 @@ def _serve(args, conn):
     return {"ok": True}
 
 
+def _rotate_password(args, conn):
+    password_file = args.home / "listener.password"
+    try:
+        if stat.S_ISDIR(password_file.lstat().st_mode):
+            raise ValueError("听众口令路径不能是目录")
+    except FileNotFoundError:
+        pass
+
+    temp = args.home / f".listener.password.{secrets.token_hex(16)}"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write((secrets.token_urlsafe(32) + "\n").encode("ascii"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, password_file)
+        try:
+            password, version = _private_text(password_file, with_version=True)
+            fingerprint = Sessions._fingerprint(Sessions.digest(password), version)
+            relay_state.initialize(conn)
+            relay_state.clear_sessions(conn, keep_fingerprint=fingerprint)
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+    finally:
+        temp.unlink(missing_ok=True)
+    return {"rotated": True}
+
+
 def register(subparsers):
     group = subparsers.add_parser("relay", help="浏览器播放接力")
-    serve = group.add_subparsers(required=True).add_parser("serve", help="运行本地接力服务")
+    commands = group.add_subparsers(required=True)
+    serve = commands.add_parser("serve", help="运行本地接力服务")
     serve.add_argument("--port", type=int, default=4534, help="本地端口")
     serve.set_defaults(handler=_serve, renderer=lambda result: "接力服务已停止")
+    rotate = commands.add_parser("rotate-password", help="重新生成听众口令并撤销旧会话")
+    rotate.set_defaults(handler=_rotate_password, renderer=lambda result: "已重新生成听众口令，所有旧登录会话已失效")

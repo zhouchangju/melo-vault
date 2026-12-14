@@ -1,8 +1,12 @@
 """Exercise the relay over loopback HTTP with disposable catalogs and an upstream stub."""
 
 import argparse
+import hashlib
 import io
 import json
+import stat
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -190,6 +194,157 @@ class RelayTest(unittest.TestCase):
 
     def audio_path(self, nav_id):
         return "/api/audio?" + urlencode({"key": self.keys[nav_id]})
+
+    def public_headers(self):
+        runtime = self.home / "runtime"
+        runtime.mkdir(mode=0o700)
+        _private(runtime / "public.url", "https://relay.example.test\n")
+        return {"Host": "relay.example.test", "Origin": "https://relay.example.test"}
+
+    def rotate_password(self, *flags):
+        return subprocess.run(
+            [sys.executable, "-m", "melo_vault", "--home", str(self.home), *flags, "relay", "rotate-password"],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_session_survives_restart_and_logout_revokes_it(self):
+        headers = self.public_headers()
+        with self.running() as server:
+            token = self.login(headers=headers, server=server)
+        with self.running() as server:
+            self.assertEqual(self.request("GET", "/api/home", token=token, headers=headers, server=server)[0], 200)
+            status, response, _ = self.request(
+                "POST", "/api/logout", data={}, token=token, headers=headers, server=server,
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("Max-Age=0", response["Set-Cookie"])
+        with self.running() as server:
+            self.assertEqual(self.request("GET", "/api/home", token=token, headers=headers, server=server)[0], 401)
+
+    def test_session_is_rejected_by_another_account_on_the_same_host(self):
+        headers = self.public_headers()
+        with self.running() as server:
+            token = self.login(headers=headers, server=server)
+        other = Upstream()
+        other.username = "other-user"
+        with patch.object(melo_vault.navidrome.Client, "from_home", return_value=other), self.running() as server:
+            self.assertEqual(self.request("GET", "/api/home", token=token, headers=headers, server=server)[0], 401)
+            self.login(headers=headers, server=server)
+
+    def test_login_and_home_set_persistent_cookie_and_store_only_its_digest(self):
+        headers = self.public_headers()
+        with self.running() as server:
+            status, login, _ = self.request(
+                "POST", "/api/login", data={"password": _PASSWORD}, headers=headers, server=server,
+            )
+            self.assertEqual(status, 200)
+            token = login["Set-Cookie"].split(";", 1)[0]
+            raw_token = token.split("=", 1)[1]
+            status, home, _ = self.request("GET", "/api/home", token=token, headers=headers, server=server)
+            self.assertEqual(status, 200)
+            self.assertEqual(home.get("X-Melo-Telemetry-Scope"), server.account)
+            for response in (login, home):
+                self.assertEqual(response["Set-Cookie"].split("; ", 1)[0], token)
+                self.assertTrue(
+                    {"Max-Age=34560000", "HttpOnly", "SameSite=Strict", "Secure"}
+                    .issubset(response["Set-Cookie"].split("; "))
+                )
+            status, state_headers, _ = self.request("GET", "/api/state", token=token, headers=headers, server=server)
+            self.assertEqual(status, 200)
+            self.assertIsNone(state_headers.get("Set-Cookie"))
+        with closing(db.connect(self.home)) as conn:
+            rows = conn.execute("SELECT * FROM relay_session").fetchall()
+            self.assertEqual([row["token_hash"] for row in rows], [hashlib.sha256(raw_token.encode()).hexdigest()])
+            self.assertNotIn(raw_token, repr([tuple(row) for row in rows]))
+            self.assertNotIn(_PASSWORD, repr([tuple(row) for row in rows]))
+
+    def test_second_relay_refresh_after_rotation_preserves_new_sessions(self):
+        headers = self.public_headers()
+        with self.running() as first, self.running() as second:
+            old_token = self.login(headers=headers, server=first)
+            result = self.rotate_password()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            password = (self.home / "listener.password").read_text().strip()
+            new_token = self.login(password=password, headers=headers, server=first)
+            self.assertEqual(self.request("GET", "/api/state", token=old_token, headers=headers, server=second)[0], 401)
+            self.assertEqual(self.request("GET", "/api/state", token=new_token, headers=headers, server=first)[0], 200)
+            self.assertEqual(self.request("GET", "/api/state", token=new_token, headers=headers, server=second)[0], 200)
+
+    def test_rotate_password_succeeds_even_when_database_is_locked(self):
+        old_token = self.login()
+        with closing(db.connect(self.home)) as lock_conn:
+            lock_conn.execute("BEGIN IMMEDIATE")
+            try:
+                args = argparse.Namespace(home=self.home)
+                with closing(db.connect(self.home)) as busy_conn:
+                    busy_conn.execute("PRAGMA busy_timeout = 10")
+                    self.assertEqual(relay._rotate_password(args, busy_conn), {"rotated": True})
+            finally:
+                lock_conn.rollback()
+        new_password = (self.home / "listener.password").read_text().strip()
+        self.assertNotEqual(new_password, _PASSWORD)
+        self.assertEqual(self.request("GET", "/api/state", token=old_token)[0], 401)
+        self.assertEqual(self.request("GET", "/api/state", token=self.login(password=new_password))[0], 200)
+
+    def test_home_does_not_renew_a_concurrently_revoked_session(self):
+        token = self.login()
+        original_home = relay.RelayHandler._home
+
+        def home_after_logout(handler, conn, body):
+            result = original_home(handler, conn, body)
+            self.assertEqual(self.request("POST", "/api/logout", data={}, token=token)[0], 200)
+            return result
+
+        with patch.object(relay.RelayHandler, "_home", home_after_logout):
+            status, headers, _ = self.request("GET", "/api/home", token=token)
+        self.assertEqual(status, 401)
+        self.assertIsNone(headers.get("Set-Cookie"))
+
+    def test_rotate_password_via_cli_revokes_sessions_and_keeps_password_private(self):
+        headers = self.public_headers()
+        password_file = self.home / "listener.password"
+        with self.running() as server:
+            old_token = self.login(headers=headers, server=server)
+            with password_file.open() as old_file:
+                result = self.rotate_password("--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"rotated": True})
+                self.assertEqual(old_file.read().strip(), _PASSWORD)
+            password = password_file.read_text().strip()
+            self.assertNotEqual(password, _PASSWORD)
+            self.assertEqual(stat.S_IMODE(password_file.stat().st_mode), 0o600)
+            self.assertEqual(self.request("GET", "/api/home", token=old_token, headers=headers, server=server)[0], 401)
+            new_token = self.login(password=password, headers=headers, server=server)
+        with self.running() as server:
+            self.assertEqual(self.request("GET", "/api/home", token=old_token, headers=headers, server=server)[0], 401)
+            self.assertEqual(self.request("GET", "/api/home", token=new_token, headers=headers, server=server)[0], 200)
+        rendered = self.rotate_password()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        self.assertEqual(rendered.stdout.strip(), "已重新生成听众口令，所有旧登录会话已失效")
+        for output in (result.stdout, result.stderr, rendered.stdout, rendered.stderr):
+            for secret in (_PASSWORD, password, password_file.read_text().strip()):
+                self.assertNotIn(secret, output)
+
+    def test_rotate_password_rejects_a_directory(self):
+        password_file = self.home / "listener.password"
+        password_file.unlink()
+        password_file.mkdir()
+        result = self.rotate_password()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("听众口令路径不能是目录", result.stderr)
+        self.assertTrue(password_file.is_dir())
+
+    def test_session_limit_evicts_least_recently_used_session(self):
+        first = self.login()
+        second = self.login()
+        self.assertEqual(self.request("GET", "/api/home", token=first)[0], 200)
+        rest = [self.login() for _ in range(127)]
+        self.assertEqual(self.request("GET", "/api/state", token=second)[0], 401)
+        self.assertEqual(self.request("GET", "/api/state", token=first)[0], 200)
+        for token in rest:
+            self.assertEqual(self.request("GET", "/api/state", token=token)[0], 200)
+        with closing(db.connect(self.home)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM relay_session").fetchone()[0], 128)
 
     def test_running_relay_revokes_sessions_when_password_changes(self):
         tokens = [self.login(), self.login()]
