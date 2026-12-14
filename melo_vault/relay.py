@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import stat
 import time
@@ -22,7 +23,7 @@ from datetime import UTC, datetime
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
@@ -258,8 +259,13 @@ class Sessions:
 
 
 class RelayServer(ThreadingHTTPServer):
+    request_timeout = 10
+    audio_idle_timeout = 300.0
+    audio_write_poll = 0.5
+
     def __init__(self, home, port):
         self.home = Path(home)
+        self.stopping = Event()
         with closing(db.connect(self.home)) as conn:
             relay_state.initialize(conn)
         self.sessions = Sessions(self.home / "listener.password")
@@ -315,8 +321,12 @@ class RelayServer(ThreadingHTTPServer):
 
     def get_request(self):
         sock, address = super().get_request()
-        sock.settimeout(10)
+        sock.settimeout(self.request_timeout)
         return sock, address
+
+    def shutdown(self):
+        self.stopping.set()
+        super().shutdown()
 
     def handle_error(self, request, client_address):
         pass
@@ -852,11 +862,35 @@ class RelayHandler(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 raise _media_error() from None
             self._start(response.status, headers)
+            self.wfile.flush()
+            try:
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                pass
+            self.connection.settimeout(min(self.server.audio_write_poll, self.server.audio_idle_timeout))
             while chunk:
-                self.wfile.write(chunk)
+                self._write_audio(chunk)
                 if remaining is not None:
                     remaining -= len(chunk)
                 chunk = _audio_chunk(response, remaining)
+
+    def _write_audio(self, chunk):
+        idle_timeout = self.server.audio_idle_timeout
+        deadline = time.monotonic() + idle_timeout
+        view = memoryview(chunk)
+        while view:
+            if self.server.stopping.is_set():
+                raise BrokenPipeError
+            try:
+                sent = self.connection.send(view)
+            except TimeoutError:
+                if time.monotonic() >= deadline:
+                    raise
+                continue
+            if not sent:
+                raise BrokenPipeError
+            view = view[sent:]
+            deadline = time.monotonic() + idle_timeout
 
     def _unsatisfied(self, content_range=None):
         headers = {"Accept-Ranges": "bytes"}

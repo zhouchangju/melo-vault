@@ -1755,7 +1755,7 @@ function flushReport() {
   });
 }
 
-function prepareMedia(item) {
+function prepareMedia(item, { networkRetried = false } = {}) {
   positionTarget = null;
   const source = offline?.local ? "/.melo-offline/" + item.sha256
     : "/api/audio?" + new URLSearchParams({ key: item.key, nav_id: item.nav_id });
@@ -1763,13 +1763,14 @@ function prepareMedia(item) {
     && audio.getAttribute("src") === (media.blobURL || source);
   const resume = sameSource && media.phase !== "retry";
   const flowing = sameSource && !audio.paused && !audio.ended && !!media?.flowing;
+  networkRetried ||= sameSource && media.networkRetried;
   if (sameSource) media.cancel();
   else {
     if (media) stopLocal();
     audio.src = source;
   }
   media = {
-    key: item.key, source, blobURL: media?.blobURL, resume, flowing,
+    key: item.key, source, blobURL: media?.blobURL, resume, flowing, networkRetried,
     phase: "arming", cancel: () => {},
   };
   const lyricsURL = offline?.local ? "/.melo-lyrics/" + item.sha256 : source.replace("/api/audio?", "/api/lyrics?");
@@ -1790,6 +1791,7 @@ function setPosition(ms) {
 
 async function startPlayback(token, position) {
   positionTarget = { ms: position };
+  token.lastMs = position;
   let needSeek = position > 0 || (token.resume && audio.currentTime > 0);
   if (audio.readyState >= 1 && !audio.seeking && Math.round(audio.currentTime * 1000) === position) {
     needSeek = false;
@@ -1857,20 +1859,20 @@ function playFailure(message = "这首歌暂时播不出来。可以点播放重
   notice("player-status", message);
 }
 
-async function localPlay(index, position = 0) {
+async function localPlay(index, position = 0, options) {
   if (!owns() || pending || pageHidden || !state.items[index]) return;
   const epoch = state.epoch;
   const task = { remote: false };
   pending = task;
   state = { ...state, index, position_ms: position };
-  const token = prepareMedia(track());
+  const token = prepareMedia(track(), options);
   notice("player-status");
   renderPlayer();
   const ok = await startPlayback(token, position);
   if (pending !== task) return;
   pending = null;
   if (owns() && epoch === state.epoch && !pageHidden) {
-    if (!ok) playFailure();
+    if (!ok || (options?.networkRetried && ok !== true)) playFailure();
     else if (ok === true && audio.ended) return finishTrack();
     renderPlayer();
     report();
@@ -1989,6 +1991,7 @@ function previous() {
 function seekTo(ms) {
   if (!owns() || pending || !Number.isFinite(ms)) return;
   state = { ...state, position_ms: Math.max(0, Math.round(ms)) };
+  if (media && media.key === track()?.key) media.lastMs = state.position_ms;
   if (media?.key === track()?.key && audio.readyState >= 1) {
     try {
       setPosition(state.position_ms);
@@ -2094,16 +2097,29 @@ for (const name of ["timeupdate", "durationchange"]) {
       }
       renderOfflineTimeline();
     } else if (signedIn && !pending) {
-      if (owns() && media?.phase === "active" && isPlaying() && !audio.seeking) media.lastMs = readPosition();
+      if (owns() && media?.phase === "active" && isPlaying() && !audio.seeking && audio.readyState >= 1) {
+        media.lastMs = readPosition();
+        if (media.networkRetried) {
+          media.networkRetrySince ??= media.lastMs;
+          if (media.lastMs - media.networkRetrySince >= 5000) media.networkRetried = false;
+        }
+      }
       renderTimeline();
     }
   });
 }
 audio.addEventListener("waiting", () => {
-  if (media) media.flowing = false;
+  if (media) {
+    media.flowing = false;
+    media.networkRetrySince = null;
+  }
   renderDiscSpin();
 });
-for (const event of ["seeking", "seeked", "volumechange"]) audio.addEventListener(event, renderDiscSpin);
+audio.addEventListener("seeking", () => {
+  if (media) media.networkRetrySince = null;
+  renderDiscSpin();
+});
+for (const event of ["seeked", "volumechange"]) audio.addEventListener(event, renderDiscSpin);
 audio.addEventListener("playing", () => {
   if (offline?.local) {
     if (media?.phase === "recovering" || media?.phase === "retry") return;
@@ -2122,7 +2138,10 @@ audio.addEventListener("playing", () => {
 });
 audio.addEventListener("pause", () => {
   if (offline?.local) return renderOfflinePlayer();
-  if (media && audio.paused) media.flowing = false;
+  if (media && audio.paused) {
+    media.flowing = false;
+    media.networkRetrySince = null;
+  }
   renderDiscSpin();
   if (!pending && owns() && media?.phase === "active" && !audio.ended && !pageHidden) {
     renderPlayer();
@@ -2319,7 +2338,16 @@ audio.addEventListener("error", () => {
   renderDiscSpin();
   if (!media || !audio.error) return;
   if (!pending && owns()) {
-    state = { ...state, position_ms: readPosition() };
+    const sameTrack = media.key === track()?.key;
+    const position = sameTrack && audio.readyState >= 1 && Number.isFinite(audio.currentTime)
+      ? Math.max(0, Math.round(audio.currentTime * 1000))
+      : media.lastMs ?? state.position_ms;
+    state = { ...state, position_ms: position };
+    if (sameTrack && media.phase === "active" && !media.blobURL
+      && audio.error.code === MediaError.MEDIA_ERR_NETWORK && !media.networkRetried && !pageHidden) {
+      localPlay(state.index, position, { networkRetried: true });
+      return;
+    }
     playFailure();
     renderPlayer();
     report();

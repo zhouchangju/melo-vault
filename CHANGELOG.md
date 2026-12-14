@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Online playback tolerates slow browser reads and resumes interrupted audio streams. If the player has to retry the track, it starts from the last playback position.
 - The player retries the same recording after a premature end. It keeps the verified audio ready if the browser requires a tap and cancels stale playback attempts on handoff.
 - Compatible iPhones and iPads can recover MP3 playback using temporary PCM audio decoded on the device. Cached files keep their original quality.
 

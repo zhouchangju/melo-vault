@@ -1,6 +1,6 @@
 "use strict";
 
-const shellCache = "melo-shell-v6";
+const shellCache = "melo-shell-v7";
 const shellPaths = ["/", "/app.css", "/app.js", "/offline.js", "/lyrics.js", "/manifest.webmanifest", "/icon.svg"];
 const originalsPrefix = "/.melo-offline/";
 const lyricsPrefix = "/.melo-lyrics/";
@@ -580,45 +580,115 @@ async function download(event, binding, key, pin, clientId, job, hash, cancelled
   backfillLyrics(event, binding, item);
 }
 
-function trackOriginal(event, binding, item, response) {
-  const reader = response.body.getReader();
-  const pieces = [];
-  let seen = 0;
+function audioSpan(response) {
+  const rawLength = response.headers.get("Content-Length");
+  const length = rawLength !== null && /^\d+$/.test(rawLength) ? Number(rawLength) : NaN;
+  if (rawLength !== null && !Number.isSafeInteger(length)) return null;
+  if (response.status === 200 && rawLength !== null) {
+    return { start: 0, end: length - 1, total: length };
+  }
+  const range = response.status === 206 && /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get("Content-Range"));
+  if (!range) return null;
+  const [start, end, total] = range.slice(1).map(Number);
+  if (![start, end, total].every(Number.isSafeInteger) || start > end || end >= total
+    || (rawLength !== null && length !== end - start + 1)) return null;
+  return { start, end, total };
+}
+
+function streamAudio(event, response, span, cache) {
+  const request = event.request;
+  const resumeController = new AbortController();
+  let reader = response.body.getReader();
+  let offset = span?.start ?? 0;
+  let delivered = 0;
+  let resumes = 0;
+  const pieces = cache ? [] : null;
   let finish;
   let settle;
   const done = new Promise((resolve, reject) => { finish = resolve; settle = reject; });
-  const transfer = storeTransfer(binding, item, done);
-  event.waitUntil(transfer.done.catch(() => {}));
+  let abort;
+  function stop(reason) {
+    resumeController.abort();
+    request.signal.removeEventListener("abort", abort);
+    if (pieces) pieces.length = 0;
+    return reader.cancel(reason).catch(() => {});
+  }
   const stream = new ReadableStream({
+    start(controller) {
+      abort = () => {
+        const error = new Error("音频传输已取消。");
+        stop(error);
+        controller.error(error);
+        finish();
+      };
+      if (request.signal.aborted) abort();
+      else request.signal.addEventListener("abort", abort, { once: true });
+    },
     async pull(controller) {
       try {
-        const { done, value } = await reader.read();
-        if (done) {
-          controller.close();
-          if (seen === item.size) {
-            new Blob(pieces).arrayBuffer().then((bytes) => verifyAndStore(
-              binding, item, new Uint8Array(bytes), response.headers.get("Content-Type") || "", false,
-            )).then((cacheId) => {
-              backfillLyrics(event, binding, item);
-              finish(cacheId);
-            }, settle);
-          } else finish();
-          return;
+        while (!resumeController.signal.aborted) {
+          let part;
+          try {
+            part = await reader.read();
+          } catch (error) {
+            if (!span || offset > span.end) throw error;
+          }
+          if (resumeController.signal.aborted) return;
+          if (part && !part.done) {
+            const value = part.value;
+            offset += value.byteLength;
+            delivered += value.byteLength;
+            if (span && offset > span.end + 1) throw new Error("音频长度与响应范围不符。");
+            if (cache && delivered <= cache.item.size) pieces.push(value);
+            else if (pieces) pieces.length = 0;
+            controller.enqueue(value);
+            return;
+          }
+          if (!span || offset > span.end) break;
+          if (delivered === 0 || resumes >= 3) throw new Error("音频传输中断。");
+          resumes++;
+          await reader.cancel().catch(() => {});
+          if (resumeController.signal.aborted) return;
+          const next = await fetch(request.url, {
+            cache: "no-store", credentials: "same-origin",
+            headers: { Range: `bytes=${offset}-${span.end}` },
+            signal: resumeController.signal,
+          });
+          if (next.status !== 206 || !next.body
+            || next.headers.get("Content-Range") !== `bytes ${offset}-${span.end}/${span.total}`) {
+            next.body?.cancel().catch(() => {});
+            throw new Error("音频续传范围不符。");
+          }
+          reader = next.body.getReader();
         }
-        seen += value.byteLength;
-        if (seen <= item.size) pieces.push(value);
-        else pieces.length = 0;
-        controller.enqueue(value);
+        if (resumeController.signal.aborted) return;
+        request.signal.removeEventListener("abort", abort);
+        controller.close();
+        if (cache && delivered === cache.item.size) {
+          const { binding, item } = cache;
+          new Blob(pieces).arrayBuffer().then((bytes) => verifyAndStore(
+            binding, item, new Uint8Array(bytes), response.headers.get("Content-Type") || "", false,
+          )).then((cacheId) => {
+            backfillLyrics(event, binding, item);
+            finish(cacheId);
+          }, settle);
+        } else finish();
       } catch (error) {
+        if (resumeController.signal.aborted) return;
+        stop(error);
         controller.error(error);
-        settle(error);
+        if (cache) settle(error);
       }
     },
     cancel(reason) {
       finish();
-      return reader.cancel(reason);
+      return stop(reason);
     },
   });
+  if (cache) {
+    const transfer = storeTransfer(cache.binding, cache.item, done, { abort });
+    event.waitUntil(transfer.done.catch(() => {}));
+  }
   return new Response(stream, response);
 }
 
@@ -709,9 +779,12 @@ async function feedAudio(event, url) {
     }
   } catch {}
   const response = await fetch(request);
-  if (!item || request.method !== "GET" || !response.body || item.size > trackLimit
-    || !fullOriginal(response, item) || !currentOriginal(binding, item) || activeTransfer(binding, item)) return response;
-  return trackOriginal(event, binding, item, response);
+  if (request.method !== "GET" || request.credentials === "omit" || !response.body) return response;
+  const span = audioSpan(response);
+  const shouldCache = item && item.size <= trackLimit && fullOriginal(response, item)
+    && currentOriginal(binding, item) && !activeTransfer(binding, item);
+  if (!span && !shouldCache) return response;
+  return streamAudio(event, response, span, shouldCache ? { binding, item } : null);
 }
 
 async function localAudio(event, hash) {

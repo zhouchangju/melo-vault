@@ -107,6 +107,131 @@ class OfflineBrowserTest(BrowserFixture):
         page.get_by_role("button", name=f"播放 {title}", exact=True).click()
         self.playing(page)
 
+    def drop_audio(self, prefix_size, *drops, reject_range=False):
+        stream = self.upstream.stream
+        remaining = iter(drops)
+
+        def interrupted(nav_id, range_header=None):
+            response = stream(nav_id, range_header)
+            if nav_id != "one":
+                return response
+            if range_header and not range_header.endswith("-"):
+                if reject_range:
+                    response.status = 416
+                    response.headers["Content-Range"] = f"bytes */{len(self.upstream.originals[nav_id])}"
+                return response
+            drop = next(remaining, None)
+            if drop is None:
+                return response
+            response.truncate(prefix_size)
+            read = response.read
+
+            def read_then_drop(size):
+                data = read(size)
+                if not data:
+                    drop.wait(8)
+                return data
+
+            response.read = read_then_drop
+            return response
+
+        self.enterContext(patch.object(self.upstream, "stream", interrupted))
+        for drop in drops:
+            self.addCleanup(drop.set)
+
+    def test_worker_resumes_truncated_stream_and_caches_verified_original(self):
+        from playwright.sync_api import expect
+
+        raw = self.upstream.originals["one"] = tone(128, seconds=12)
+        with closing(db.connect(self.home)) as conn:
+            catalog.sync_tracks(conn, self.upstream.server_key, [
+                {"id": "one", "title": "单曲 A", "artist": "歌手", "duration": 12},
+                {"id": "two", "title": "单曲 B", "missing": True},
+                {"id": "bad", "title": "校验失败", "missing": True},
+            ])
+        drop = Event()
+        self.drop_audio(240_044, drop)
+        page = self.page(self.chromium, tracks=1)
+        self.open_sheet(page)
+        page.check("#offline-enabled")
+        page.click("#offline-close")
+        wait_for(page, "Boolean(navigator.serviceWorker.controller)")
+        self.start_track(page, "单曲 A")
+        page.locator("#audio").evaluate("audio => { audio.playbackRate = 3; }")
+        drop.set()
+
+        wait_for(page, "document.querySelector('#audio').ended")
+        expect(page.locator("#player-status")).to_be_hidden()
+        expect(page.locator("#now-title")).to_have_text("单曲 A")
+        self.open_sheet(page)
+        expect(page.locator("#offline-download-list li")).to_have_count(1)
+        ranges = [header for nav_id, header in self.upstream.streams if nav_id == "one"]
+        self.assertEqual(len(ranges), 2, ranges)
+        self.assertIn(ranges[0], (None, "bytes=0-"))
+        self.assertRegex(ranges[1], rf"^bytes=[1-9][0-9]*-{len(raw) - 1}$")
+        digest = page.evaluate("""async () => {
+          const response = await fetch(document.querySelector('#audio').src);
+          const bytes = await crypto.subtle.digest('SHA-256', await response.arrayBuffer());
+          return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+        }""")
+        self.assertEqual(digest, hashlib.sha256(raw).hexdigest())
+        self.assertEqual([header for nav_id, header in self.upstream.streams if nav_id == "one"], ranges)
+        self.assertFalse(self.errors)
+
+    def test_player_retries_network_error_once_and_keeps_progress(self):
+        from playwright.sync_api import expect
+
+        first_drop, second_drop = Event(), Event()
+        self.drop_audio(240_044, first_drop, second_drop, reject_range=True)
+        page = self.page(self.chromium)
+        wait_for(page, "Boolean(navigator.serviceWorker.controller)")
+        page.evaluate("""() => {
+          window.audioLoads = 0;
+          window.audioErrors = [];
+          window.audioSeeks = [];
+          const audio = document.querySelector('#audio');
+          audio.addEventListener('loadedmetadata', () => audioLoads++);
+          audio.addEventListener('seeked', () => audioSeeks.push(audio.currentTime));
+          window.addEventListener('error', ({target}) => {
+            if (target !== audio) return;
+            audioErrors.push({code: audio.error.code, position: audio.currentTime});
+            Object.defineProperties(audio, {
+              readyState: {configurable: true, value: 0},
+              currentTime: {configurable: true, value: 0},
+            });
+            audio.addEventListener('error', () => {
+              delete audio.readyState;
+              delete audio.currentTime;
+            }, {once: true});
+          }, true);
+        }""")
+        self.start_track(page, "单曲 A")
+        wait_for(page, "document.querySelector('#audio').currentTime >= 1.25")
+        first_drop.set()
+        wait_for(page, """() => {
+          const audio = document.querySelector('#audio');
+          return audioLoads === 2 && !audio.paused && !audio.muted && audio.currentTime >= 1.25;
+        }""")
+        seek, failed_at = page.evaluate("[audioSeeks[0], audioErrors[0].position]")
+        self.assertGreaterEqual(seek, max(1.0, failed_at - 0.75))
+        expect(page.locator("#player-status")).to_be_hidden()
+        wait_for(page, "document.querySelector('#audio').currentTime >= audioSeeks[0] + 1")
+        second_drop.set()
+
+        expect(page.locator("#player-status")).to_have_text("这首歌暂时播不出来。可以点播放重试，或切到下一首。")
+        expect(page.locator("#now-title")).to_have_text("单曲 A")
+        wait_for(page, """Number(document.querySelector('#seek').value) >=
+                          Math.max(1750, (audioErrors[1].position - 0.75) * 1000)""")
+        wait_for(page, """async () => {
+          const state = await (await fetch('/api/state')).json();
+          return !state.playing && state.position_ms >= Math.max(1750, (audioErrors[1].position - 0.75) * 1000);
+        }""")
+        self.assertEqual(page.evaluate("audioErrors.map(error => error.code)"), [2, 2])
+        self.assertEqual(page.evaluate("audioLoads"), 2)
+        self.assertEqual(sum(nav_id == "one" and (not header or header.endswith("-"))
+                             for nav_id, header in self.upstream.streams), 2)
+        self.assertFalse(self.errors)
+
     def early_end(self, page, duration="0", position="0"):
         page.locator("#audio").evaluate(f"""a => {{
           a.pause();

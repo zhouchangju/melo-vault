@@ -4,6 +4,7 @@ import argparse
 import io
 import json
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -592,6 +593,36 @@ class RelayTest(unittest.TestCase):
             status, _, _ = self.request("POST", "/api/mix", token=token, data={"text": "来36首"})
         self.assertEqual(status, 200)
         self.assertEqual(self.specs[-1]["limit"], 36)
+
+    @contextmanager
+    def stalled_audio(self):
+        self.upstream.audio = bytes(range(256)) * (32 * 1024)
+        self.server.request_timeout = 0.15
+        self.server.audio_write_poll = 0.05
+        token = self.login()
+        with closing(HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)) as conn:
+            conn.request("GET", self.audio_path("audio-a"), headers={"Cookie": token})
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                prefix = response.read(1024)
+                time.sleep(2 * self.server.request_timeout)
+                yield response, prefix
+
+    def test_audio_survives_backpressure_beyond_request_timeout(self):
+        with self.stalled_audio() as (response, prefix):
+            self.assertEqual(prefix + response.read(), self.upstream.audio)
+
+    def test_shutdown_releases_stalled_audio_stream(self):
+        with self.stalled_audio():
+            upstream = self.upstream.responses[-1]
+            self.assertFalse(upstream.closed)
+            deadline = time.monotonic() + 1
+            self.server.shutdown()
+            self.server.server_close()
+            while not upstream.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(upstream.closed, "Relay left the stalled stream open")
+            self.assertLess(time.monotonic(), deadline)
 
     def test_range_head_and_backend_errors(self):
         token = self.login()
