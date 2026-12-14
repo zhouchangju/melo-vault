@@ -148,3 +148,19 @@ class CollectionsTest(unittest.TestCase):
         self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
         collections.delete(self.conn, "old")
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM user_collection_item").fetchone()[0], 0)
+
+    def test_collection_counts_exclude_qq_items_linked_to_another_account(self):
+        from tests.test_catalog import song as qq_song
+
+        qq = self.home / "qq.json"
+        qq.write_text(json.dumps(snapshot(songs=[qq_song("qq-only", title="Unique QQ Track")])))
+        catalog.import_qq(self.conn, qq)
+        folder = collections.create(self.conn, "Focus", server_key=self.server)
+        self.assertTrue(collections.add_track(self.conn, folder["collection_id"], "qq:qq-only", server_key=self.server)["added"])
+        self.assertEqual(collections.list_collections(self.conn, server_key=self.server)[0]["track_count"], 1)
+        catalog.sync_tracks(self.conn, "other-server", [child("other-rec", title="Other Recording")])
+        other_key = next(r["nav_key"] for r in catalog.tracks(self.conn) if r["server_key"] == "other-server")
+        catalog.set_match(self.conn, "confirm", "qq-only", other_key)
+        self.assertEqual(collections.list_collections(self.conn, server_key=self.server)[0]["track_count"], 0)
+        self.assertEqual(collections.get(self.conn, folder["collection_id"], server_key=self.server)["items"], [])
+        self.assertEqual(self.cli("list")[0]["track_count"], 0)

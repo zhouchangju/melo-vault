@@ -65,9 +65,11 @@ def context_command(args, conn):
         selected = sorted(tracks)
         warnings = []
         reasons = {}
+        include_local = args.server_key is None
         if spec is not None:
             result = mixes.generate(
-                conn, spec.json() | {"scene": scene}, now=now.astimezone(), tracks=library, server_key=server_key,
+                conn, spec.json() | {"scene": scene}, now=now.astimezone(), tracks=library,
+                server_key=server_key, include_local=include_local,
             )
             reasons = {row["key"]: row["reasons"] for row in result["items"]}
             selected = list(reasons)
@@ -75,7 +77,9 @@ def context_command(args, conn):
         end = args.offset + args.limit
         batch = [tracks[key] for key in selected[args.offset:end]]
         current = MixSpec.validate(spec.json() | {"scene": scene}) if spec else MixSpec(scene=scene)
-        collected = mixes.collect_evidence(conn, batch, current, now, server_key=server_key)
+        collected = mixes.collect_evidence(
+            conn, batch, current, now, server_key=server_key, include_local=include_local,
+        )
 
     items = []
     for row in batch:

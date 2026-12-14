@@ -83,13 +83,15 @@ def list_collections(conn, *, server_key=None, tracks=None) -> list[dict]:
     with db.transaction(conn, write=False):
         if not _has_collections(conn):
             return []
+        scope = server_key or ""
         folders = [dict(row) for row in conn.execute(
-            _DETAILS + f" WHERE {_scope_column(conn)} = ? ORDER BY c.name_key", (server_key or "",),
+            _DETAILS + f" WHERE {_scope_column(conn)} = ? ORDER BY c.name_key", (scope,),
         )]
-        if folders and tracks is not None:
+        if folders:
+            visible = catalog.account_recordings(conn, scope) if tracks is None else tracks
             counts = Counter(
                 entry["collection_id"]
-                for entries in track_memberships(conn, tracks, server_key=server_key).values()
+                for entries in track_memberships(conn, visible, server_key=scope).values()
                 for entry in entries
             )
             for folder in folders:
@@ -97,13 +99,24 @@ def list_collections(conn, *, server_key=None, tracks=None) -> list[dict]:
         return folders
 
 
-def get(conn, identifier: str, *, server_key=None) -> dict:
+def get(conn, identifier: str, *, server_key=None, tracks=None) -> dict:
     with db.transaction(conn, write=False):
-        result = _find(conn, identifier, server_key)
-        result["items"] = [dict(row) for row in conn.execute("""
+        scope = server_key or ""
+        result = _find(conn, identifier, scope)
+        visible = catalog.account_recordings(conn, scope) if tracks is None else tracks
+        aliases = catalog.recording_aliases(conn, visible.values() if isinstance(visible, Mapping) else visible)
+        seen = set()
+        items = []
+        for row in conn.execute("""
             SELECT track_key, added_at, note FROM user_collection_item
             WHERE collection_id = ? ORDER BY added_at, track_key
-        """, (result["collection_id"],))]
+        """, (result["collection_id"],)):
+            track = aliases.get(row["track_key"])
+            if track is not None and track["key"] not in seen:
+                seen.add(track["key"])
+                items.append(dict(row))
+        result["items"] = items
+        result["track_count"] = len(items)
         return result
 
 

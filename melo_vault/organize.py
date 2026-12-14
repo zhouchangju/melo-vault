@@ -357,10 +357,13 @@ def classify_command(args, conn):
         index = _track_index(tracks)
         if args.key is not None and args.key not in index:
             raise ValueError("找不到稳定曲目键")
-        annotation_rows = mixes._annotation_rows(conn, datetime.now(UTC))
+        scope = mixes._evidence_server(conn, {t["server_key"] for t in tracks if t["server_key"] is not None}, args.server_key)
+        annotation_rows = mixes._annotation_rows(
+            conn, datetime.now(UTC), server_key=scope, include_local=args.server_key is None,
+        )
         proposed = suggestions(conn)
         audio = audio_features.cached(conn)
-        memberships = collections.track_memberships(conn, tracks, server_key=args.server_key)
+        memberships = collections.track_memberships(conn, tracks, server_key=scope)
         groups = defaultdict(Counter)
         items = []
         matched = 0

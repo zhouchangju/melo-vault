@@ -2017,7 +2017,7 @@ function flushTelemetry() {
     scope,
     requestFn: (path, body) => {
       if (!signedIn || currentSession !== session || scope !== telemetryScope) throw new Error();
-      return request(path, body, { scope, keepalive: true });
+      return request(path, body, { scope, keepalive: pageHidden || document.hidden });
     },
     onRecorded: () => { if (currentSession === session && !pageHidden) refreshPersonal(); },
   });

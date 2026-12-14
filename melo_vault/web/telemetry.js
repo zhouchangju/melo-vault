@@ -3,6 +3,8 @@
 window.meloTelemetry = (() => {
   const limit = 500;
   const batchSize = 50;
+  const maxBatchBytes = 48 * 1024;
+  const encoder = new TextEncoder();
   const memory = new Map();
   let database;
   let active;
@@ -56,8 +58,17 @@ window.meloTelemetry = (() => {
     const rows = await withEvents("readonly", (store) => store.getAll()).catch(() => []);
     const entries = new Map(rows.map((entry) => [entry.event_id, entry]));
     for (const [id, entry] of memory) entries.set(id, entry);
-    return [...entries.values()].filter((entry) => entry.scope === scope)
-      .sort(oldestFirst).slice(0, batchSize);
+    const ordered = [...entries.values()].filter((entry) => entry.scope === scope).sort(oldestFirst);
+    const batch = [];
+    let bytes = 16;
+    for (const entry of ordered) {
+      if (batch.length >= batchSize) break;
+      const size = encoder.encode(JSON.stringify(entry.event)).length + 1;
+      if (batch.length && bytes + size > maxBatchBytes) break;
+      batch.push(entry);
+      bytes += size;
+    }
+    return batch;
   }
 
   function eventId() {

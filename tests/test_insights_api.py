@@ -339,3 +339,48 @@ class InsightsAPITest(unittest.TestCase):
         with (root / "pyproject.toml").open("rb") as stream:
             data = tomllib.load(stream)["tool"]["setuptools"]["package-data"]["melo_vault"]
         self.assertIn("web/telemetry.js", data)
+
+    def test_shared_qq_feedback_and_annotations_stay_isolated_across_accounts(self):
+        owner = self.upstream.server_key
+        qq = self.home / "qq.json"
+        qq.write_text(json.dumps(snapshot(songs=[song("shared")])))
+        catalog.import_qq(self.conn, qq)
+        key = "qq:shared"
+
+        self.assertEqual(self.success(self.post("feedback", {"key": key, "action": "like", "enabled": True})),
+                         {"ok": True, "removed": False})
+        created = self.success(self.post("annotations", {"key": key, "tags": ["写代码"], "note": "Owner secret"}))
+        annotation_id = created["annotation_ids"][0]
+
+        other = InsightsUpstream()
+        other.server_key = "foreign-server"
+        self.server.client = other
+        self.assertEqual(self.success(self.post("feedback", {"key": key, "action": "like", "enabled": True})),
+                         {"ok": True, "removed": False})
+        self.assertEqual(len(mixes.feedback_history(self.conn, key, server_key=owner)), 1)
+        self.assertEqual(len(mixes.feedback_history(self.conn, key, server_key=other.server_key)), 1)
+        meta = self.success(self.post("track-meta", {"keys": [key]}))["meta"][key]
+        self.assertEqual(meta["annotations"], [])
+        self.assertEqual(
+            self.post("annotations", {"key": key, "annotation_id": annotation_id, "enabled": False})[0], 404,
+        )
+        self.server.client = self.upstream
+        owner_meta = self.success(self.post("track-meta", {"keys": [key]}))["meta"][key]
+        self.assertEqual([row["annotation_id"] for row in owner_meta["annotations"]], [annotation_id])
+
+    def test_unconfigured_relay_mix_does_not_leak_another_accounts_collections_or_telemetry(self):
+        owner = self.upstream.server_key
+        qq = self.home / "qq.json"
+        qq.write_text(json.dumps(snapshot(songs=[song("shared")])))
+        catalog.import_qq(self.conn, qq)
+        key = "qq:shared"
+        folder = collections.create(self.conn, "写代码", server_key=owner)
+        collections.add_track(self.conn, folder["collection_id"], key, server_key=owner)
+        self.success(self.post("telemetry", {"events": [
+            self.event("ev-owner", track_key=key, nav_id=None, scene="coding"),
+            self.event("ev-owner-2", track_key=key, nav_id=None, scene="coding"),
+        ]}))
+        self.server.client = None
+        result = self.success(self.post("mix", {"spec": {"scene": "coding", "limit": 5}}))
+        row = next(item for item in result["items"] if item["key"] == key)
+        self.assertFalse(any("写代码" in reason or "完整收听" in reason for reason in row["reasons"]))

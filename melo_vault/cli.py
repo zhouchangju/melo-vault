@@ -228,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "requires_db", True):
             with closing(db.connect(args.home)) as conn:
                 catch_up = args.command in ("mix", "mixes", "context", "curate")
-                if catch_up or args.command in ("collection", "classify", "feedback"):
+                if catch_up or args.command in ("collection", "classify", "feedback", "annotate", "annotations"):
                     account = nav_transport.configured_account(args.home)
                     args.server_key = account.server_key if account else None
                     if catch_up and account:

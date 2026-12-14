@@ -638,7 +638,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             spec["limit"] = min(limit, spec["limit"])
             spec["playable_only"] = playable_only or spec["playable_only"]
             client = self.server.client
-            result = mixes.generate(conn, spec, tracks=tracks, server_key=client.server_key if client else None)
+            result = mixes.generate(conn, spec, tracks=tracks, server_key=client.server_key if client else "")
         except RequestError:
             raise
         except ValueError as error:
@@ -717,8 +717,9 @@ class RelayHandler(BaseHTTPRequestHandler):
         except ValueError:
             raise RequestError(400, "请求场景无效") from None
         with db.transaction(conn, write=False):
+            client = self.server.client
             tracks = self._feedback_tracks(conn, keys)
-            return {"states": mixes.preferences(conn, tracks, scene=scene)}
+            return {"states": mixes.preferences(conn, tracks, scene=scene, server_key=client.server_key if client else "")}
 
     def _feedback(self, conn, body):
         from . import mixes
@@ -795,18 +796,21 @@ class RelayHandler(BaseHTTPRequestHandler):
         from . import listening
 
         client = self.server.client
+        server_key = client.server_key if client else ""
         nav = listening.signals(conn, client.server_key) if client else {}
         sessions = telemetry.signals(conn, client.server_key) if client else {}
-        preferences = mixes.preferences(conn, tracks)
+        preferences = mixes.preferences(conn, tracks, server_key=server_key)
         return {
             key: _track_stats(track, preferences[key]["global"], nav.get(track["nav_id"], {}), sessions.get(key, {}))
             for key, track in tracks.items()
         }
 
     def _active_annotations(self, conn, tracks):
+        client = self.server.client
+        server_key = client.server_key if client else ""
         aliases = catalog.recording_aliases(conn, tracks.values())
         notes = {}
-        for alias, rows in mixes._annotation_rows(conn, datetime.now(UTC)).items():
+        for alias, rows in mixes._annotation_rows(conn, datetime.now(UTC), server_key=server_key).items():
             if (track := aliases.get(alias)) is not None:
                 notes.setdefault(track["key"], []).extend(
                     {field: row[field] for field in ("annotation_id", "tag", "scene", "note")}
@@ -869,16 +873,20 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _annotations(self, conn, body):
         key = text(body, "key", 256)
+        client = self.server.client
+        server_key = client.server_key if client else ""
         if body.keys() == {"key", "annotation_id", "enabled"}:
             annotation_id = integer(body, "annotation_id", 1, 2**63 - 1)
             enabled = boolean(body, "enabled")
             with db.transaction(conn):
                 track = self._feedback_tracks(conn, [key], account_only=True)[key]
-                notes = mixes._annotation_rows(conn, datetime.now(UTC))
+                notes = mixes._annotation_rows(conn, datetime.now(UTC), server_key=server_key)
                 if not any(row["annotation_id"] == annotation_id
                            for alias in (track["key"], track["nav_key"]) for row in notes[alias]):
                     raise RequestError(404, "找不到此曲目的标注")
-                return mixes.set_annotation_enabled(conn, key, annotation_id, enabled=enabled)
+                return mixes.set_annotation_enabled(
+                    conn, key, annotation_id, enabled=enabled, server_key=server_key,
+                )
         if body.keys() - {"key", "tags", "scene", "note"}:
             raise RequestError(400, "标注请求字段无效")
         tags = body.get("tags", [])
@@ -889,7 +897,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         with db.transaction(conn):
             self._feedback_tracks(conn, [key], account_only=True)
             try:
-                return mixes.annotate(conn, key, tags=tags, scene=scene, note=note)
+                return mixes.annotate(conn, key, tags=tags, scene=scene, note=note, server_key=server_key)
             except ValueError:
                 raise RequestError(422, "无法保存标注，请检查标签或备注") from None
 
