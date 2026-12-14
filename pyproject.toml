@@ -35,6 +35,7 @@ melo_vault = [
     "web/app.js",
     "web/lyrics.js",
     "web/offline.js",
+    "web/telemetry.js",
     "web/sw.js",
     "web/manifest.webmanifest",
     "web/icon.svg",

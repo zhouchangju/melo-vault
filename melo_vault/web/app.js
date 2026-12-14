@@ -32,10 +32,25 @@ let pageHidden = false;
 const blankHome = () => ({ tracks: 0, playable: 0, mixes: [], items: [] });
 const pageSize = 100;
 const homeProposal = (items, offset = 0) => ({ title: "可以播放", items, offset, warnings: [], scene: "" });
-const panes = { library: "catalog", saved: "saved", queue: "queue-panel" };
+const panes = { library: "catalog", saved: "saved", queue: "queue-panel", mine: "mine" };
 const busyWork = new Set();
 const preferenceStates = new Map();
 const feedbackWrites = new Set();
+const trackMetadata = new Map();
+const blankMine = () => ({ view: "liked_tracks", snapshot: null, collections: null, folder: null, selected: null });
+let mine = blankMine();
+let mineRows = [];
+let queueRows = [];
+let nowDetails = null;
+let insightRequest = 0;
+let collectionRequest = 0;
+let collectionListRequest = null;
+let personalWrite = false;
+const telemetry = window.meloTelemetry;
+const telemetryScopeKey = "melo-telemetry-scope";
+let telemetryScope = "";
+try { telemetryScope = localStorage.getItem(telemetryScopeKey) || ""; } catch {}
+let queueOrigin = { source: "queue", scene: "" };
 let preferenceContext = null;
 let home = blankHome();
 let catalogProposal = homeProposal([]);
@@ -96,12 +111,13 @@ function notice(id, value = "", timeout = 0) {
   if (timeout && value) noticeTimers.set(id, setTimeout(() => notice(id), timeout));
 }
 
-async function request(path, body, { keepalive = false, signIn = false, queue = null } = {}) {
+async function request(path, body, { keepalive = false, signIn = false, queue = null, scope = "" } = {}) {
   const requestSession = session;
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), path === "/api/sync" ? 90_000 : 10_000);
   const headers = body === undefined ? {} : { "Content-Type": "application/json" };
   if (queue !== null) headers["X-Melo-Queue"] = queue;
+  if (scope) headers["X-Melo-Telemetry-Scope"] = scope;
   try {
     const result = await fetch(path, {
       method: body === undefined ? "GET" : "POST",
@@ -113,13 +129,17 @@ async function request(path, body, { keepalive = false, signIn = false, queue = 
       keepalive,
     });
     const data = result.ok ? await result.json() : await result.json().catch(() => ({}));
-    if (!result.ok) {
+    if (!result.ok || (path === "/api/telemetry" && result.status !== 200)) {
       if (result.status === 401 && !signIn && requestSession === session) {
         showLogin(signedIn ? "伴听会话已结束，请重新登录。" : "");
       }
       throw Object.assign(new Error(data.error || "操作未完成，请重试。"), {
         status: result.status, state: data.state,
       });
+    }
+    if (path === "/api/home" && requestSession === session) {
+      telemetryScope = result.headers.get("X-Melo-Telemetry-Scope") || "";
+      try { localStorage.setItem(telemetryScopeKey, telemetryScope); } catch {}
     }
     return data;
   } catch (error) {
@@ -160,6 +180,7 @@ function showLogin(message = "", offlineAction = "expire") {
   }
   const wasSignedIn = signedIn;
   signedIn = false;
+  flushTelemetry();
   if (wasSignedIn) {
     ++session;
     device = "";
@@ -177,6 +198,17 @@ function showLogin(message = "", offlineAction = "expire") {
     home = blankHome();
     proposal = libraryProposal = catalogProposal = homeProposal([]);
     preferenceStates.clear();
+    trackMetadata.clear();
+    mine = blankMine();
+    nowDetails = null;
+    byId("now-details").replaceChildren();
+    byId("now-details").hidden = true;
+    byId("collection-tools").replaceChildren();
+    byId("collection-list").replaceChildren();
+    renderMine();
+    renderCollections();
+    collectionListRequest = null;
+    personalWrite = false;
     offerProposal(null);
     feedbackWrites.clear();
     preferenceContext = null;
@@ -217,6 +249,7 @@ async function enter(data) {
   device = Array.from(crypto.getRandomValues(new Uint8Array(16)),
     (value) => value.toString(16).padStart(2, "0")).join("");
   signedIn = true;
+  flushTelemetry();
   setScreen("ready");
   offline?.start();
   notice("login-status");
@@ -560,7 +593,8 @@ function setPane(next) {
   }
   pane = next;
   byId("sections").dataset.pane = pane;
-  byId("play-all").hidden = pane !== "library";
+  byId("play-all").hidden = pane !== "library" && pane !== "mine";
+  resultControls = null;
   renderPages();
   for (const [name, id] of Object.entries(panes)) {
     const active = name === pane;
@@ -595,6 +629,12 @@ function setPane(next) {
 function changePane(next) {
   ++navigation;
   setPane(next);
+  if (next === "mine") {
+    renderCollections();
+    refreshInsights();
+  }
+  renderResultControls();
+  loadPreferences();
 }
 
 function showProposal(next) {
@@ -820,6 +860,7 @@ function renderResults() {
   }
   resultControls = null;
   renderFeedback();
+  renderPersonalMetadata();
   renderPlayer();
 }
 
@@ -834,8 +875,8 @@ function renderResultControls() {
   const controls = JSON.stringify([current, playing, blocked]);
   if (resultControls === controls) return;
   resultControls = controls;
-  byId("play-all").disabled = blocked || !proposal.items.some((item) => item.playable);
-  for (const { row, item, play } of resultRows) {
+  byId("play-all").disabled = blocked || !(pane === "mine" ? mineItems() : proposal.items).some((item) => item.playable);
+  for (const { row, item, play } of [...resultRows, ...mineRows]) {
     const active = recordingId(item) === current;
     if (active) row.setAttribute("aria-current", "true");
     else row.removeAttribute("aria-current");
@@ -932,11 +973,14 @@ function songContent(song, item) {
   const metadata = item.artists.join("、");
   const artists = element("span", "track-meta", metadata);
   artists.title = [metadata, item.album].filter(Boolean).join(" / ");
-  copy.append(title, artists);
+  const pills = element("span", "track-pills");
+  pills.hidden = true;
+  copy.append(title, artists, pills);
   song.append(art, copy);
+  return pills;
 }
 
-function resultRow(item, scene, signature) {
+function resultRow(item, scene, signature, playRow = playProposal) {
   const row = element("li", "result");
   row.dataset.key = item.key;
   const entry = { row, item, signature, controls: [] };
@@ -945,14 +989,14 @@ function resultRow(item, scene, signature) {
   if (item.playable) {
     song = entry.play = button("", () => {
       if (!pending && recordingId(track()) === recordingId(item)) togglePlayback();
-      else playProposal(entry.index);
+      else playRow(entry.index);
     }, "song");
     song.dataset.playKey = item.key;
     song.setAttribute("aria-label", "播放 " + item.title);
   } else {
     song = element("div", "song");
   }
-  songContent(song, item);
+  entry.pills = songContent(song, item);
   const time = element("span", "track-time", item.playable ? secondsText(item.duration || NaN) : "暂无音源");
   if (!item.playable && typeof item.qq_mid === "string" && /^[A-Za-z0-9]+$/.test(item.qq_mid)) {
     const link = element("a", "qq-link", "QQ 音乐 ↗");
@@ -1007,6 +1051,11 @@ function feedbackDetails(entry, scene) {
   }
   info.append(actions, status);
   details.append(summary, info);
+  details.addEventListener("toggle", () => {
+    if (!details.open || entry.personal) return;
+    info.append(...personalDetails(entry));
+    renderPersonalMetadata();
+  });
   return details;
 }
 
@@ -1028,7 +1077,7 @@ function applyPreferences(item, scene, states) {
 }
 
 function renderFeedback(changedId) {
-  for (const entry of resultRows) {
+  for (const entry of [...resultRows, ...mineRows, ...(nowDetails ? [nowDetails] : [])]) {
     const id = recordingId(entry.item);
     if (changedId && id !== changedId) continue;
     const scopes = preferenceStates.get(id)?.scopes;
@@ -1052,18 +1101,21 @@ function renderHeart() {
 
 function loadPreferences() {
   if (!signedIn) return;
-  const { scene, items } = proposal;
+  const scene = pane === "library" ? proposal.scene : "";
+  const items = pane === "mine" ? mineItems() : pane === "queue" ? state.items : proposal.items;
   const player = displayTrack();
   const extra = player && !items.some(item => recordingId(item) === recordingId(player)) ? player : null;
   const extraId = recordingId(extra);
-  if (preferenceContext?.proposal === proposal && preferenceContext.extraId === extraId) return;
-  const context = { proposal, extraId };
+  if (preferenceContext?.items === items && preferenceContext.scene === scene && preferenceContext.extraId === extraId) return;
+  const context = { items, scene, extraId };
   preferenceContext = context;
   const currentSession = session;
-  for (const batch of extra ? [items, [extra]] : [items]) {
-    if (!batch.length) continue;
+  const targets = [...new Map([...items, ...(extra ? [extra] : [])].map(item => [item.key, item])).values()];
+  for (let offset = 0; offset < targets.length; offset += pageSize) {
+    const batch = targets.slice(offset, offset + pageSize);
     const versions = batch.map(item => preferenceEntry(recordingId(item)).version);
-    request("/api/preferences", { keys: batch.map(item => item.key), scene }).then(({ states }) => {
+    const keys = batch.map(item => item.key);
+    request("/api/preferences", { keys, scene }).then(({ states }) => {
       if (currentSession !== session || preferenceContext !== context) return;
       for (const [index, item] of batch.entries()) {
         const id = recordingId(item);
@@ -1075,6 +1127,13 @@ function loadPreferences() {
     }).catch((error) => {
       if (currentSession === session && preferenceContext === context && error.retryable) preferenceContext = null;
     });
+    request("/api/track-meta", { keys }).then(({ meta }) => {
+      if (currentSession !== session || preferenceContext !== context) return;
+      for (const item of batch) {
+        if (Object.hasOwn(meta, item.key)) trackMetadata.set(recordingId(item), meta[item.key]);
+      }
+      renderPersonalMetadata();
+    }).catch(() => {});
   }
 }
 
@@ -1109,6 +1168,7 @@ async function writeFeedback(item, action, scene, status) {
       throw new Error("未能确认偏好，请重试。");
     }
     message = action === "reset" ? "已清除偏好" : enabled ? "已记录" : "已取消";
+    if (!scene && ["like", "dislike", "reset"].includes(action)) refreshPersonal();
   } catch (error) {
     if (currentSession !== session) return;
     entry.scopes.delete(scene);
@@ -1136,6 +1196,366 @@ async function writeFeedback(item, action, scene, status) {
 byId("heart").addEventListener("click", () => {
   const item = displayTrack();
   if (item) writeFeedback(item, "like", "");
+});
+
+const emptyMineItems = [];
+const mineSources = { liked_tracks: "favorites", recent_tracks: "recent", top_tracks: "recent", collections: "collection" };
+const presetTags = ["写代码", "通勤", "放松", "运动", "睡前", "纯音乐"];
+const timeLabels = { morning: "上午", afternoon: "下午", evening: "傍晚", late_night: "夜晚" };
+
+function mineItems() {
+  return (mine.view === "collections" ? mine.folder?.items : mine.snapshot?.[mine.view]) || emptyMineItems;
+}
+
+function playMine(index) {
+  playProposal(index, mineItems(), { source: mineSources[mine.view], scene: "" });
+}
+
+function namedInput(label, maximum, { required = false, value = "" } = {}) {
+  const input = element("input");
+  input.maxLength = maximum;
+  input.placeholder = label;
+  input.setAttribute("aria-label", label);
+  input.required = required;
+  input.value = value;
+  return input;
+}
+
+function personalForm(label, inputs, apply) {
+  const form = element("form", "personal-form");
+  const submit = element("button", "quiet", label);
+  submit.type = "submit";
+  form.append(...inputs, submit);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    try { await apply(); } finally { submit.disabled = false; }
+  });
+  return form;
+}
+
+function collectionForm(label, status, apply, value = "") {
+  const input = namedInput("收藏夹名称", 200, { required: true, value });
+  return personalForm(label, [input], async () => {
+    const name = input.value.trim();
+    if (name && await apply(name, status)) input.value = "";
+  });
+}
+
+function detailStatus(node, text) {
+  node.textContent = text;
+  node.hidden = !text;
+}
+
+function personalGroup(label, onOpen) {
+  const group = element("div", "personal-group");
+  const content = element("div");
+  const trigger = button(label, () => {
+    content.hidden = !content.hidden;
+    trigger.setAttribute("aria-expanded", !content.hidden);
+    if (!content.hidden) onOpen?.();
+  });
+  trigger.setAttribute("aria-expanded", "false");
+  content.hidden = true;
+  group.append(trigger, content);
+  return { group, content, trigger };
+}
+
+function personalDetails(entry) {
+  const { item } = entry;
+  const tagChips = element("div", "personal-actions");
+  const memberChips = element("div", "personal-actions");
+  const status = element("p", "feedback-status");
+  status.setAttribute("role", "status");
+  status.hidden = true;
+  const tags = personalGroup("标签与备注");
+  const folders = personalGroup("收藏夹", () => loadCollections(status));
+  const addTag = (labels, note = "") => changePersonal("/api/annotations", { key: item.key, tags: labels, note }, status);
+  const presets = element("div", "personal-actions");
+  for (const tag of presetTags) presets.append(button(tag, () => addTag([tag])));
+  const tagInput = namedInput("自定义标签", 80);
+  const noteInput = namedInput("备注", 1000);
+  const annotationForm = personalForm("保存", [tagInput, noteInput], async () => {
+    const tag = tagInput.value.trim();
+    const note = noteInput.value.trim();
+    if (!tag && !note) return;
+    if (await addTag(tag ? [tag] : [], note)) tagInput.value = noteInput.value = "";
+  });
+  tags.content.append(tagChips, presets, annotationForm);
+  const create = personalGroup("+ 新建收藏夹");
+  create.content.append(collectionForm("创建并加入", status, async (name) => {
+    const folder = await changePersonal("/api/collections", { action: "create", name }, status);
+    if (!folder) return false;
+    const added = await changePersonal("/api/collections", {
+      action: "add", collection_id: folder.collection_id, key: item.key,
+    }, status);
+    if (added && !create.content.hidden) create.trigger.click();
+    return added;
+  }));
+  folders.content.append(memberChips, create.group);
+  entry.personal = { tagChips, memberChips, status };
+  return [tags.group, folders.group, status];
+}
+
+function renderPersonalMetadata() {
+  for (const entry of [...resultRows, ...mineRows, ...queueRows, ...(nowDetails ? [nowDetails] : [])]) {
+    const meta = trackMetadata.get(recordingId(entry.item));
+    const playCount = meta?.play_count ?? entry.item.play_count ?? 0;
+    const annotations = meta?.annotations || [];
+    if (entry.pills && (entry.pillMeta !== meta || entry.pillCount !== playCount)) {
+      const tags = [...new Set(annotations.map(row => row.tag).filter(Boolean))].slice(0, 3);
+      const labels = playCount ? [`${playCount} 次`, ...tags] : tags;
+      entry.pills.replaceChildren(...labels.map(label => element("span", "track-pill", label)));
+      entry.pills.hidden = !labels.length;
+      entry.pillMeta = meta;
+      entry.pillCount = playCount;
+    }
+    if (!entry.personal || (entry.drawerMeta === meta && entry.drawerCollections === mine.collections)) continue;
+    const { key } = entry.item;
+    const { tagChips, memberChips, status } = entry.personal;
+    tagChips.replaceChildren(...annotations.map((annotation) => {
+      const label = [annotation.tag, annotation.note].filter(Boolean).join(" · ");
+      const remove = button(label + " ×", () => changePersonal("/api/annotations", {
+        key, annotation_id: annotation.annotation_id, enabled: false,
+      }, status));
+      remove.setAttribute("aria-label", "移除标注 " + label);
+      return remove;
+    }));
+    const memberships = new Set(meta?.collections.map(folder => folder.collection_id));
+    memberChips.replaceChildren(...(mine.collections ?? meta?.collections ?? []).map((folder) => {
+      const added = memberships.has(folder.collection_id);
+      const toggle = button(folder.name, () => changePersonal("/api/collections", {
+        action: added ? "remove" : "add", key, collection_id: folder.collection_id,
+      }, status));
+      toggle.setAttribute("aria-pressed", added);
+      toggle.disabled = !meta;
+      return toggle;
+    }));
+    entry.drawerMeta = meta;
+    entry.drawerCollections = mine.collections;
+  }
+}
+
+function renderNowDetails(item) {
+  const holder = byId("now-details");
+  holder.hidden = !item || !signedIn;
+  if (holder.hidden || nowDetails?.item.key === item.key) return;
+  nowDetails = { item, controls: [] };
+  const details = feedbackDetails(nowDetails, "");
+  details.className = "";
+  const summary = details.firstElementChild;
+  summary.replaceChildren(element("span", "", "曲目标注与收藏"));
+  summary.removeAttribute("aria-label");
+  holder.replaceChildren(details);
+  renderFeedback();
+  renderPersonalMetadata();
+}
+
+function renderMine() {
+  const profile = mine.snapshot?.summary;
+  byId("mine-stats").hidden = !profile;
+  if (profile) {
+    const minutes = Math.floor(profile.total_listened_ms / 60000);
+    byId("mine-plays").textContent = profile.total_plays;
+    byId("mine-likes").textContent = profile.liked_count;
+    byId("mine-time").textContent = minutes >= 60 ? `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`
+      : minutes ? `${minutes} 分钟` : `${Math.floor(profile.total_listened_ms / 1000)} 秒`;
+    const busiest = Object.entries(profile.time_buckets).sort((a, b) => b[1] - a[1])[0];
+    byId("mine-hour").textContent = timeLabels[busiest?.[0]] || "—";
+  }
+  for (const tab of byId("mine-tabs").children) tab.setAttribute("aria-pressed", tab.dataset.view === mine.view);
+  renderMineTracks();
+}
+
+function renderMineTracks() {
+  const list = byId("mine-tracks");
+  const previous = new Map(mineRows.map(entry => [entry.signature, entry]));
+  const collectionId = mine.view === "collections" ? mine.selected : null;
+  mineRows = mineItems().map((item, index) => {
+    const signature = JSON.stringify([collectionId, item.key, item.nav_id, item.title, item.artists,
+      item.album, item.duration, item.playable, item.note]);
+    let entry = previous.get(signature);
+    if (!entry) {
+      entry = resultRow(item, "", signature, playMine);
+      if (collectionId) {
+        if (item.note) entry.row.append(element("p", "collection-note muted", item.note));
+        const remove = button("移出收藏夹", () => changePersonal("/api/collections", {
+          action: "remove", collection_id: collectionId, key: item.key,
+        }, byId("mine-status")), "quiet collection-remove");
+        remove.setAttribute("aria-label", "移出收藏夹 " + item.title);
+        entry.row.append(remove);
+      }
+    }
+    entry.item = item;
+    entry.index = index;
+    previous.delete(signature);
+    return entry;
+  });
+  for (const entry of previous.values()) entry.row.remove();
+  for (const { row, index } of mineRows) {
+    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+  }
+  list.hidden = !mineRows.length;
+  resultControls = null;
+  renderResultControls();
+  renderFeedback();
+  renderPersonalMetadata();
+}
+
+function renderCollections() {
+  const tools = byId("collection-tools");
+  const list = byId("collection-list");
+  const show = mine.view === "collections";
+  tools.hidden = !show;
+  list.hidden = !show || !!mine.selected || !mine.collections?.length;
+  if (!show) return;
+  const status = byId("mine-status");
+  const folder = mine.folder?.collection;
+  if (folder) {
+    const head = element("div", "collection-head");
+    const back = button("返回收藏夹", () => selectCollection(null));
+    const rename = element("details");
+    rename.append(element("summary", "quiet", "重命名"),
+      collectionForm("保存名称", status, (name) => changePersonal("/api/collections", {
+        action: "rename", collection_id: folder.collection_id, name,
+      }, status), folder.name));
+    const deletion = element("details");
+    deletion.append(element("summary", "quiet", "删除"),
+      button("确认删除收藏夹", () => changePersonal("/api/collections", {
+        action: "delete", collection_id: folder.collection_id,
+      }, status)));
+    head.append(back, element("h2", "", folder.name), rename, deletion);
+    tools.replaceChildren(head);
+    if (folder.description) tools.append(element("p", "muted", folder.description));
+  } else if (mine.selected) {
+    tools.replaceChildren(button("返回收藏夹", () => selectCollection(null)));
+  } else if (!tools.firstElementChild?.matches(".personal-form")) {
+    tools.replaceChildren(collectionForm("新建收藏夹", status,
+      (name) => changePersonal("/api/collections", { action: "create", name }, status)));
+  }
+  list.replaceChildren(...(mine.collections || []).map((collection) => {
+    const row = element("li");
+    const open = button("", () => selectCollection(collection.collection_id), "saved-entry");
+    open.append(element("span", "", collection.name),
+      element("span", "collection-count", `${collection.track_count} 首`), icon("chevron"));
+    row.append(open);
+    return row;
+  }));
+}
+
+function mineEmpty() {
+  const messages = {
+    liked_tracks: "还没有喜欢的曲目。",
+    recent_tracks: "还没有收听记录。",
+    top_tracks: "还没有播放统计。",
+    collections: mine.selected ? "这个收藏夹还没有曲目。" : "还没有收藏夹。",
+  };
+  const hasContent = mine.view === "collections" && !mine.selected ? mine.collections?.length : mineItems().length;
+  notice("mine-status", hasContent ? "" : messages[mine.view]);
+}
+
+async function refreshInsights() {
+  if (!signedIn) return;
+  const current = mine;
+  const version = ++insightRequest;
+  if (!mine.snapshot) notice("mine-status", "正在读取收听记录…");
+  try {
+    const data = await request("/api/insights");
+    if (mine !== current || version !== insightRequest) return;
+    mine.snapshot = data;
+    mine.collections = data.collections;
+    renderMine();
+    if (mine.view === "collections" && !mine.selected) renderCollections();
+    if (mine.view !== "collections" || !mine.selected) mineEmpty();
+    if (pane === "mine") loadPreferences();
+  } catch (error) {
+    if (mine === current && version === insightRequest && pane === "mine") notice("mine-status", error.message);
+  }
+}
+
+async function loadCollections(status) {
+  if (!signedIn || mine.collections) return;
+  const current = mine;
+  collectionListRequest ??= request("/api/collections").finally(() => {
+    if (mine === current) collectionListRequest = null;
+  });
+  try {
+    const { collections } = await collectionListRequest;
+    if (mine === current && !mine.collections) {
+      mine.collections = collections;
+      renderPersonalMetadata();
+    }
+  } catch (error) {
+    if (mine === current) detailStatus(status, error.message);
+  }
+}
+
+async function selectCollection(collectionId) {
+  const version = ++collectionRequest;
+  const current = mine;
+  if (collectionId !== mine.selected) mine.folder = null;
+  mine.selected = collectionId;
+  renderCollections();
+  renderMineTracks();
+  if (!collectionId) return mineEmpty();
+  if (!mine.folder) notice("mine-status", "正在打开收藏夹…");
+  try {
+    const folder = await request("/api/collections/tracks", { collection_id: collectionId });
+    if (mine !== current || version !== collectionRequest) return;
+    mine.folder = folder;
+    renderCollections();
+    renderMineTracks();
+    mineEmpty();
+    loadPreferences();
+  } catch (error) {
+    if (mine === current && version === collectionRequest) notice("mine-status", error.message);
+  }
+}
+
+function refreshPersonal() {
+  preferenceContext = null;
+  loadPreferences();
+  if (pane === "mine") refreshInsights();
+}
+
+async function changePersonal(path, body, status) {
+  if (!signedIn || personalWrite) return false;
+  personalWrite = true;
+  const current = mine;
+  try {
+    const result = await request(path, body);
+    if (mine !== current) return false;
+    if (result.collections) {
+      ++insightRequest;
+      mine.collections = result.collections;
+      renderPersonalMetadata();
+      if (mine.view === "collections") {
+        if (body.action === "delete" && mine.selected === body.collection_id) await selectCollection(null);
+        else if (mine.selected && mine.selected === body.collection_id) await selectCollection(mine.selected);
+        else renderCollections();
+      }
+    }
+    refreshPersonal();
+    if (status !== byId("mine-status") || !result.collections) detailStatus(status, "已保存");
+    return result;
+  } catch (error) {
+    if (mine === current) detailStatus(status, error.message);
+    return false;
+  } finally {
+    if (mine === current) personalWrite = false;
+  }
+}
+
+byId("mine-tabs").addEventListener("click", (event) => {
+  const view = event.target.closest("button")?.dataset.view;
+  if (!view || view === mine.view) return;
+  mine.view = view;
+  renderMine();
+  renderCollections();
+  if (view === "collections" && mine.selected) selectCollection(mine.selected);
+  else if (mine.snapshot) mineEmpty();
+  else refreshInsights();
+  loadPreferences();
 });
 
 async function selectMix({ body, title, nextView, originalSpec }, successMessage = "", reveal = true) {
@@ -1282,6 +1702,8 @@ byId("sync").addEventListener("click", async () => {
   try {
     const data = await request("/api/sync", {});
     if (currentSession !== session) return;
+    flushTelemetry();
+    refreshPersonal();
     await offline?.start("refresh");
     if (currentSession !== session) return;
     const lastOffset = Math.max(0, Math.ceil(data.playable / pageSize) - 1) * pageSize;
@@ -1363,17 +1785,19 @@ let queueControls = null;
 
 function renderQueue() {
   if (renderedQueueVersion !== queueVersion) {
-    byId("queue-list").replaceChildren(...state.items.map((item, index) => {
+    queueRows = state.items.map((item, index) => {
       const row = element("li");
       const song = button("", () => {
         if (index === state.index) togglePlayback();
-        else move(index);
+        else move(index, "select_other", { source: "queue", scene: "" });
       }, "song");
       song.setAttribute("aria-label", "播放 " + item.title);
-      songContent(song, item);
+      const pills = songContent(song, item);
       row.append(song);
-      return row;
-    }));
+      return { row, item, pills };
+    });
+    byId("queue-list").replaceChildren(...queueRows.map(entry => entry.row));
+    renderPersonalMetadata();
     renderedQueueVersion = queueVersion;
     byId("queue-size").textContent = `${state.items.length} 首`;
     byId("queue-empty").hidden = state.items.length !== 0;
@@ -1517,6 +1941,7 @@ function renderPlayer() {
   renderQueue();
   renderResultControls();
   renderHeart();
+  renderNowDetails(item);
   loadPreferences();
   renderMediaSession(item, local, playing);
 }
@@ -1539,6 +1964,7 @@ function renderOfflinePlayer() {
   notice("now-artists", item?.artists.join("、"));
   notice("now-status", preparing ? "正在准备播放…" : playing ? "正在离线播放" : "");
   for (const id of ["heart", "relay", "shuffle", "repeat"]) byId(id).hidden = true;
+  byId("now-details").hidden = true;
   byId("transport").hidden = false;
   byId("timeline").hidden = !item;
   const play = byId("play");
@@ -1583,7 +2009,28 @@ function renderMediaSession(item, local, playing) {
   }
 }
 
-function stopLocal(unload = false) {
+function flushTelemetry() {
+  const currentSession = session;
+  const scope = telemetryScope;
+  return telemetry?.flush({
+    signedIn: signedIn && !!scope,
+    scope,
+    requestFn: (path, body) => {
+      if (!signedIn || currentSession !== session || scope !== telemetryScope) throw new Error();
+      return request(path, body, { scope, keepalive: true });
+    },
+    onRecorded: () => { if (currentSession === session && !pageHidden) refreshPersonal(); },
+  });
+}
+
+function startListening() {
+  if (!media?.listening) return;
+  telemetry?.start(media.listening);
+  telemetry?.setPlaying(!audio.paused && !audio.muted && !audio.seeking && !audio.ended && audio.readyState >= 3);
+}
+
+function stopLocal(unload = false, reason = "pause_exit") {
+  telemetry?.finish(reason);
   positionTarget = null;
   seekEditing = false;
   media?.cancel();
@@ -1666,6 +2113,7 @@ async function poll() {
     const snapshot = await requestPlayback("/api/state");
     if (currentSession === session && snapshot) {
       useSnapshot(snapshot, "poll", previous);
+      if (!byId("connection-status").hidden) flushTelemetry();
       notice("connection-status");
       flushReport();
       loadPreferences();
@@ -1765,13 +2213,19 @@ function prepareMedia(item) {
   const flowing = sameSource && !audio.paused && !audio.ended && !!media?.flowing;
   if (sameSource) media.cancel();
   else {
-    if (media) stopLocal();
+    if (media) stopLocal(false, "select_other");
     audio.src = source;
   }
   media = {
     key: item.key, source, blobURL: media?.blobURL, resume, flowing,
     phase: "arming", cancel: () => {},
+    listening: {
+      trackKey: item.key, navId: item.nav_id, durationMs: item.duration * 1000,
+      ...queueOrigin, scene: offline?.local ? "" : queueOrigin.scene,
+      device: deviceLabel, offline: !!offline?.local || !navigator.onLine, scope: telemetryScope,
+    },
   };
+  telemetry?.start(media.listening);
   const lyricsURL = offline?.local ? "/.melo-lyrics/" + item.sha256 : source.replace("/api/audio?", "/api/lyrics?");
   lyrics?.setTrack(item, lyricsURL);
   renderMediaSession(item, true, false);
@@ -1786,6 +2240,12 @@ function setPosition(ms) {
     if (media.phase === "retry" && offline?.local) media.position = Math.round(time * 1000);
   }
   audio.currentTime = time;
+  return time * 1000;
+}
+
+function manualPosition(ms) {
+  const from = audio.currentTime * 1000;
+  telemetry?.noteSeek(from, setPosition(ms));
 }
 
 async function startPlayback(token, position) {
@@ -1848,12 +2308,13 @@ async function startPlayback(token, position) {
   if (started !== true) return false;
   token.phase = "active";
   audio.muted = false;
+  startListening();
   lyrics?.refresh();
   return true;
 }
 
 function playFailure(message = "这首歌暂时播不出来。可以点播放重试，或切到下一首。") {
-  stopLocal(true);
+  stopLocal(true, "error");
   notice("player-status", message);
 }
 
@@ -1879,7 +2340,7 @@ async function localPlay(index, position = 0) {
   }
 }
 
-async function remotePlay(action, fields) {
+async function remotePlay(action, fields, origin = { source: "queue", scene: "" }) {
   if (!signedIn || !stateAvailable || pending || pageHidden) return;
   const currentSession = session;
   const epoch = state.epoch;
@@ -1887,7 +2348,7 @@ async function remotePlay(action, fields) {
   pending = task;
   setBusy(task, true);
   if (owns()) state = { ...state, position_ms: readPosition(), playing: false };
-  stopLocal(true);
+  stopLocal(true, action === "load" ? "select_other" : "pause_exit");
   // WebKit grants playback permission to this element during the click.
   // It has no source until the grant identifies the track.
   audio.play().catch(() => {});
@@ -1909,6 +2370,7 @@ async function remotePlay(action, fields) {
       return;
     }
     if (action === "claim") preferenceContext = null;
+    queueOrigin = origin;
     if (pageHidden) {
       stopLocal();
       saveOnExit();
@@ -1942,7 +2404,11 @@ function shuffled(items) {
   return order;
 }
 
-function playProposal(proposedIndex, items = proposal.items) {
+function playProposal(proposedIndex, items = proposal.items, origin = {
+  source: proposal.kind === "search" ? "search" : proposal.query?.nextView === "saved" ? "saved"
+    : proposal.spec ? "mix" : "catalog",
+  scene: proposal.scene,
+}) {
   const playable = items.filter((item) => item.playable);
   if (!playable.length) return;
   const index = proposedIndex === undefined ? 0
@@ -1959,7 +2425,7 @@ function playProposal(proposedIndex, items = proposal.items) {
     keys: order.map((candidate) => candidate.key), index: start, position_ms: 0,
     ...(state.shuffle ? { source_order: playable.map((candidate) => candidate.key) } : {}),
     playing: false, repeat: state.repeat, shuffle: state.shuffle,
-  });
+  }, origin);
 }
 
 function pause() {
@@ -1969,21 +2435,43 @@ function pause() {
     notice("player-status", "已取消准备，点播放重试。");
   }
   audio.pause();
+  telemetry?.setPlaying(false);
   renderPlayer();
   report();
 }
 
-function move(index) {
+function move(index, reason = "select_other", origin = queueOrigin) {
   if (!owns() || pending) return;
   if (index < 0 && state.repeat === "all") index = state.items.length - 1;
   if (index >= state.items.length && state.repeat === "all") index = 0;
-  if (state.items[index]) localPlay(index);
+  if (state.items[index]) {
+    telemetry?.finish(reason);
+    queueOrigin = origin;
+    localPlay(index);
+  }
 }
 
 function previous() {
   if (!owns() || pending) return;
   if (readPosition() > 3000 || (state.index === 0 && state.repeat !== "all")) seekTo(0);
-  else move(state.index - 1);
+  else move(state.index - 1, "skip_prev");
+}
+
+function moveOffline(delta, reason) {
+  const index = offline.tracks.findIndex((item) => item.sha256 === offline.local.item?.sha256);
+  if (!offline.tracks[index + delta]) return;
+  telemetry?.finish(reason);
+  offline.move(delta);
+}
+
+function nextTrack() {
+  if (offline?.local) moveOffline(1, "skip_next");
+  else move(state.index + 1, "skip_next");
+}
+
+function previousTrack() {
+  if (offline?.local) moveOffline(-1, "skip_prev");
+  else previous();
 }
 
 function seekTo(ms) {
@@ -1991,7 +2479,7 @@ function seekTo(ms) {
   state = { ...state, position_ms: Math.max(0, Math.round(ms)) };
   if (media?.key === track()?.key && audio.readyState >= 1) {
     try {
-      setPosition(state.position_ms);
+      manualPosition(state.position_ms);
     } catch {
       notice("player-status", "暂时无法跳转，可以继续播放后再试。");
     }
@@ -2019,11 +2507,11 @@ function togglePlayback() {
   }
 }
 
-byId("play-all").addEventListener("click", () => playProposal());
+byId("play-all").addEventListener("click", () => pane === "mine" ? playMine() : playProposal());
 byId("claim").addEventListener("click", () => remotePlay("claim", {}));
 byId("play").addEventListener("click", togglePlayback);
-byId("prev").addEventListener("click", () => offline?.local ? offline.move(-1) : previous());
-byId("next").addEventListener("click", () => offline?.local ? offline.move(1) : move(state.index + 1));
+byId("prev").addEventListener("click", previousTrack);
+byId("next").addEventListener("click", nextTrack);
 byId("repeat").addEventListener("click", () => {
   if (!owns() || pending) return;
   state = { ...state, repeat: { off: "all", all: "one", one: "off" }[state.repeat] };
@@ -2074,7 +2562,7 @@ byId("seek").addEventListener("change", (event) => {
   const ms = Number(event.target.value);
   if (offline?.local) {
     seekEditing = false;
-    setPosition(ms);
+    manualPosition(ms);
     renderOfflineTimeline();
   } else seekTo(ms);
 });
@@ -2100,19 +2588,26 @@ for (const name of ["timeupdate", "durationchange"]) {
   });
 }
 audio.addEventListener("waiting", () => {
+  telemetry?.setPlaying(false);
   if (media) media.flowing = false;
   renderDiscSpin();
+});
+audio.addEventListener("seeking", () => telemetry?.setPlaying(false));
+audio.addEventListener("seeked", () => {
+  if (!audio.paused && media?.phase === "active") startListening();
 });
 for (const event of ["seeking", "seeked", "volumechange"]) audio.addEventListener(event, renderDiscSpin);
 audio.addEventListener("playing", () => {
   if (offline?.local) {
     if (media?.phase === "recovering" || media?.phase === "retry") return;
     if (media && !audio.paused && !audio.ended) media.phase = "active";
+    startListening();
     notice("player-status");
     renderOfflinePlayer();
     return;
   }
   if (owns()) offline?.preload(state.items[state.index + 1]);
+  if (owns()) startListening();
   if (media) media.flowing = true;
   renderDiscSpin();
   if (!pending && owns() && media?.phase === "active" && isPlaying()) {
@@ -2121,6 +2616,7 @@ audio.addEventListener("playing", () => {
   }
 });
 audio.addEventListener("pause", () => {
+  if (audio.paused) telemetry?.setPlaying(false);
   if (offline?.local) return renderOfflinePlayer();
   if (media && audio.paused) media.flowing = false;
   renderDiscSpin();
@@ -2277,6 +2773,8 @@ async function finishTrack() {
     return;
   }
   if (!credibleEnd(item)) return recoverTrack(item, media);
+  if (!local && state.repeat === "one") telemetry?.noteRepeat();
+  telemetry?.finish("completed");
   if (local) {
     if (!byId("next").disabled) offline.move(1);
     else renderOfflinePlayer();
@@ -2305,11 +2803,13 @@ async function finishTrack() {
   else if (state.index < state.items.length - 1 || state.repeat === "all") move(state.index + 1);
 }
 audio.addEventListener("ended", () => {
+  telemetry?.setPlaying(false);
   renderDiscSpin();
   finishTrack();
 });
 audio.addEventListener("error", () => {
   if (media?.phase === "recovering") return;
+  if (media && audio.error) telemetry?.finish("error");
   if (offline?.local) {
     if (audio.error && media?.blobURL) playFailure();
     else if (audio.error) notice("player-status", "这台设备无法播放此原件。");
@@ -2327,6 +2827,7 @@ audio.addEventListener("error", () => {
 });
 
 function saveOnExit() {
+  telemetry?.finish("pause_exit");
   if (!owns()) return;
   if (pending?.ending) return pending.ending;
   const fields = playbackFields(false);
@@ -2356,11 +2857,15 @@ window.addEventListener("online", () => {
   }
   nextReconnect = 0;
   nextOfflineAttempt = 0;
+  flushTelemetry();
   poll();
 });
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) poll();
-  else if (media?.phase === "recovering") pause();
+  else {
+    if (media?.phase === "recovering") pause();
+    if (audio.paused) telemetry?.finish("pause_exit");
+  }
 });
 
 if ("mediaSession" in navigator) {
@@ -2372,13 +2877,13 @@ if ("mediaSession" in navigator) {
       localPlay(state.index, audio.ended ? 0 : readPosition());
     },
     pause,
-    previoustrack: () => offline?.local ? offline.move(-1) : previous(),
-    nexttrack: () => offline?.local ? offline.move(1) : move(state.index + 1),
-    seekto: ({ seekTime }) => offline?.local ? setPosition(seekTime * 1000) : seekTo(seekTime * 1000),
+    previoustrack: previousTrack,
+    nexttrack: nextTrack,
+    seekto: ({ seekTime }) => offline?.local ? manualPosition(seekTime * 1000) : seekTo(seekTime * 1000),
     seekbackward: ({ seekOffset = 10 }) => offline?.local
-      ? setPosition((audio.currentTime - seekOffset) * 1000) : seekTo(readPosition() - seekOffset * 1000),
+      ? manualPosition((audio.currentTime - seekOffset) * 1000) : seekTo(readPosition() - seekOffset * 1000),
     seekforward: ({ seekOffset = 10 }) => offline?.local
-      ? setPosition((audio.currentTime + seekOffset) * 1000) : seekTo(readPosition() + seekOffset * 1000),
+      ? manualPosition((audio.currentTime + seekOffset) * 1000) : seekTo(readPosition() + seekOffset * 1000),
   };
   for (const [action, handler] of Object.entries(handlers)) {
     try {
@@ -2391,7 +2896,7 @@ if ("mediaSession" in navigator) {
 
 const lyrics = typeof createMeloLyrics === "function" ? createMeloLyrics({
   audio,
-  seek: (ms) => offline?.local ? setPosition(ms) : seekTo(ms),
+  seek: (ms) => offline?.local ? manualPosition(ms) : seekTo(ms),
   isReady: () => media?.phase === "active" && audio.readyState >= 1,
   onCarLine: () => {
     const local = offline?.local;
@@ -2415,7 +2920,14 @@ const offline = typeof createMeloOffline === "function" ? createMeloOffline({
   },
 }) : null;
 
+for (const id of ["lyrics-open-line", "lyrics-open-disc"]) {
+  byId(id).addEventListener("click", () => {
+    if (byId("lyrics-sheet").open) telemetry?.noteLyricsOpened();
+  });
+}
+
 setPane("library");
+flushTelemetry();
 window.setInterval(poll, 1800);
 window.setInterval(() => { if (isPlaying()) report(); }, 3000);
 connect();

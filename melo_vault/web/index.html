@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/app.css">
   <script src="/offline.js" defer></script>
   <script src="/lyrics.js" defer></script>
+  <script src="/telemetry.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body data-screen="checking" data-busy="false">
@@ -230,6 +231,7 @@
             <p id="owner" class="muted"></p>
             <button id="claim" type="button" class="quiet" hidden>接到这里</button>
           </div>
+          <div id="now-details" class="now-details" hidden></div>
           <p id="player-status" class="notice" role="status" hidden></p>
           <p id="connection-status" class="notice" role="status" hidden></p>
         </div>
@@ -275,6 +277,7 @@
             <button id="catalog" type="button" aria-controls="library-view" aria-pressed="true">曲库</button>
             <button id="saved" type="button" aria-controls="saved-view" aria-pressed="false">歌单</button>
             <button id="queue-panel" type="button" aria-controls="queue-view" aria-pressed="false">队列</button>
+            <button id="mine" type="button" aria-controls="mine-view" aria-pressed="false">我的</button>
           </div>
           <button id="play-all" type="button" class="play-all" disabled><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-play"/></svg>播放全部</button>
         </div>
@@ -313,6 +316,24 @@
             <button id="queue-home" type="button" class="quiet">返回曲库</button>
           </div>
           <ol id="queue-list"></ol>
+        </div>
+        <div id="mine-view" class="pane" hidden>
+          <dl id="mine-stats" class="mine-stats" hidden>
+            <div><dt>总播放次数</dt><dd id="mine-plays"></dd></div>
+            <div><dt>总收听时长</dt><dd id="mine-time"></dd></div>
+            <div><dt>喜欢曲目数</dt><dd id="mine-likes"></dd></div>
+            <div><dt>最常听时段</dt><dd id="mine-hour"></dd></div>
+          </dl>
+          <div id="mine-tabs" class="personal-actions" role="group" aria-label="个人音乐">
+            <button class="quiet" type="button" data-view="liked_tracks" aria-pressed="true">我喜欢</button>
+            <button class="quiet" type="button" data-view="recent_tracks" aria-pressed="false">最近听过</button>
+            <button class="quiet" type="button" data-view="top_tracks" aria-pressed="false">最常听</button>
+            <button class="quiet" type="button" data-view="collections" aria-pressed="false">收藏夹</button>
+          </div>
+          <p id="mine-status" class="notice" role="status" hidden></p>
+          <div id="collection-tools" hidden></div>
+          <ol id="collection-list" hidden></ol>
+          <ol id="mine-tracks" class="results"></ol>
         </div>
         <div id="pages" hidden>
           <button id="page-prev" type="button" class="icon-button" aria-label="上一页"><svg class="icon" aria-hidden="true" focusable="false"><use href="#icon-chevron"/></svg></button>

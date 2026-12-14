@@ -1,7 +1,7 @@
 "use strict";
 
-const shellCache = "melo-shell-v6";
-const shellPaths = ["/", "/app.css", "/app.js", "/offline.js", "/lyrics.js", "/manifest.webmanifest", "/icon.svg"];
+const shellCache = "melo-shell-v7";
+const shellPaths = ["/", "/app.css", "/app.js", "/offline.js", "/lyrics.js", "/telemetry.js", "/manifest.webmanifest", "/icon.svg"];
 const originalsPrefix = "/.melo-offline/";
 const lyricsPrefix = "/.melo-lyrics/";
 const lyricsLimit = 1024 ** 2;
