@@ -6,11 +6,11 @@ import os
 import re
 import stat
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import audio_features, catalog, listening, organize
+from . import audio_features, catalog, collections, listening, organize, telemetry
 from .db import transaction
 from .mix_rules import INSTRUMENTAL, Cue, feature_cue, scene_hint
 from .mix_spec import (
@@ -369,6 +369,13 @@ def _signals(conn, tracks):
     }
 
 
+def _telemetry_signals(conn, tracks):
+    return {
+        server: telemetry.signals(conn, server)
+        for server in sorted({track["server_key"] for track in tracks if track["server_key"]})
+    }
+
+
 @dataclass
 class Evidence:
     track: dict
@@ -390,13 +397,18 @@ class Evidence:
     liked: bool
     classification: list[dict]
     audio: dict | None
+    telemetry: dict = field(default_factory=dict)
+    collections: tuple[str, ...] = ()
+    feedback_history_count: int = 0
+    quick_skip_times: tuple[datetime, ...] = ()
 
     @property
     def label_tags(self):
         return {normalize(row["tag"]) for row in self.classification}
 
     @classmethod
-    def collect(cls, track, signals, feedback_rows, annotation_rows, spec, now, suggested, audio):
+    def collect(cls, track, signals, feedback_rows, annotation_rows, spec, now, suggested, audio,
+                *, tel, collection_names, history_counts):
         aliases = _keys(track)
         scopes = {"", spec.scene}
         feature_scopes = set(spec.energy_sequence)
@@ -424,7 +436,10 @@ class Evidence:
         history = track["memberships"]["history"]
         signal = signals.get(track["server_key"], {}).get(track["nav_id"], {})
         listening_seen = _timestamp(signal.get("last_seen"))
-        last_played = max(filter(None, (_timestamp(track["last_played"]), listening_seen)), default=None)
+        last_played = max(filter(None, (
+            _timestamp(track["last_played"]), listening_seen, _timestamp(tel.get("last_played")),
+        )), default=None)
+        online_plays = max(track["play_count"] or 0, signal.get("plays") or 0, tel.get("online_plays") or 0)
         active_preference = feedback.get(("", "preference"))
         liked = (
             active_preference["action"] == "like" if active_preference
@@ -439,12 +454,17 @@ class Evidence:
             | {("标签", value) for value in tags},
             annotations, [row for row in active if row["scene"] in scopes],
             [row for row in active if row["scene"] in feature_scopes], last_played,
-            max(track["play_count"] or 0, signal.get("plays") or 0),
+            online_plays + (tel.get("offline_plays") or 0),
             signal.get("early_stops") or 0,
             tuple(_timestamp(t) for t in signal.get("early_stop_times", ())),
             min((_timestamp(row["snapshot_at"]) for row in history), default=None),
             bool(track["nav_id"] and not track["missing"]), liked,
-            organize.labels(track, annotations, suggested, metrics), metrics,
+            organize.labels(track, annotations, suggested, metrics, user_collections=collection_names), metrics,
+            telemetry=tel, collections=collection_names,
+            feedback_history_count=sum(history_counts.get(key, 0) for key in aliases),
+            quick_skip_times=tuple(
+                stamp for value in tel.get("quick_skip_times", ()) if (stamp := _timestamp(value)) is not None
+            ),
         )
 
 
@@ -506,7 +526,7 @@ def _age_days(stamp, now):
     return max(0.0, (now - stamp).total_seconds() / 86400)
 
 
-def _score(item, spec, playlists, profile, now):
+def _score(item, spec, playlists, profile, now, current_bucket):
     track = item.track
     score = 0.0
     reasons = []
@@ -578,6 +598,28 @@ def _score(item, spec, playlists, profile, now):
                   if stamp is not None and now - timedelta(days=14) < stamp <= now)
     if penalty:
         add(-penalty, "近期监听有早停信号，降低重复推荐")
+    tel = item.telemetry
+    if tel:
+        engagement = min(1.2, tel["replays"] * 0.45 + tel["seek_backs"] * 0.3)
+        if tel["completion_rate"] is not None and tel["completion_rate"] >= 0.85 and tel["sessions"] >= 2:
+            engagement += 0.45
+        if tel["lyrics_views"] >= 2:
+            engagement += 0.2
+        if engagement:
+            weight = 0.25 if spec.mode in {"discover", "old"} else 1.0
+            add(min(1.5, engagement) * weight, "收听投入度高（完播、重播、回听或查看歌词）")
+        skip_penalty = sum((14 - _age_days(stamp, now)) / 18 for stamp in item.quick_skip_times
+                           if now - timedelta(days=14) < stamp <= now)
+        if skip_penalty:
+            add(-skip_penalty, "近期主动快速切歌，暂时降低推荐")
+        time_buckets = tel["time_buckets"]
+        total_plays = sum(time_buckets.values())
+        bucket_plays = time_buckets.get(current_bucket, 0)
+        if total_plays >= 3 and bucket_plays >= 2 and bucket_plays * 2 >= total_plays:
+            bucket_name = {
+                "morning": "上午", "afternoon": "午后", "evening": "傍晚", "late_night": "深夜",
+            }[current_bucket]
+            add(0.6, f"常在当前时段收听（{bucket_name}）")
     if item.last_played is None and spec.mode == "discover":
         if item.plays == 0:
             add(1.65, "探索候选 · 曲库中没有播放记录")
@@ -601,6 +643,10 @@ def _score(item, spec, playlists, profile, now):
             scene_evidence = True
         elif suggestion := _soft_scene(item, spec.scene):
             add(*suggestion)
+            scene_evidence = True
+        scene_plays = tel.get("scene_plays", {}).get(spec.scene, 0)
+        if scene_plays >= 2 and not _blocked(item, spec.scene):
+            add(min(2.4, 0.8 * scene_plays), f"曾在该场景有效收听 {scene_plays} 次")
             scene_evidence = True
         if not scene_evidence:
             reasons.append("场景适配未知")
@@ -631,8 +677,11 @@ def _score(item, spec, playlists, profile, now):
 
 
 def _soft_scene(item, scene):
-    weights = {"playlist_current": 1.6, "playlist_history": 1.0, "ai": 1.0}
-    sources = {"playlist_current": "当前 QQ 歌单分类", "playlist_history": "历史 QQ 歌单分类", "ai": "AI 建议"}
+    weights = {"playlist_current": 1.6, "playlist_history": 1.0, "collection": 1.6, "ai": 1.0}
+    sources = {
+        "playlist_current": "当前 QQ 歌单分类", "playlist_history": "历史 QQ 歌单分类",
+        "collection": "个人收藏集分类", "ai": "AI 建议",
+    }
     return max(
         ((weights[row["source"]] * row["confidence"], f"{sources[row['source']]} · {row['tag']}，可能适合")
          for row in item.classification if row["source"] in weights
@@ -715,12 +764,20 @@ def _select(candidates, evidence, cues, spec):
 
 def collect_evidence(conn, tracks, spec, now):
     signals = _signals(conn, tracks)
+    telemetry_signals = _telemetry_signals(conn, tracks)
+    user_collections = collections.track_memberships(conn, tracks)
+    history_counts = feedback_history_counts(conn)
     feedback_rows = _feedback_rows(conn)
     annotation_rows = _annotation_rows(conn, now)
     suggested = organize.suggestions(conn)
     audio = audio_features.cached(conn)
     return {
-        track["key"]: Evidence.collect(track, signals, feedback_rows, annotation_rows, spec, now, suggested, audio)
+        track["key"]: Evidence.collect(
+            track, signals, feedback_rows, annotation_rows, spec, now, suggested, audio,
+            tel=telemetry_signals.get(track["server_key"], {}).get(track["key"], {}),
+            collection_names=tuple(row["name"] for row in user_collections.get(track["key"], ())),
+            history_counts=history_counts,
+        )
         for track in tracks
     }
 
@@ -728,9 +785,12 @@ def collect_evidence(conn, tracks, spec, now):
 def generate(conn, spec, *, now=None, tracks=None) -> dict:
     """Apply rules, rank recordings with local evidence, and explain the results."""
     spec = MixSpec.validate(spec)
-    now = datetime.now(UTC) if now is None else _timestamp(now)
+    local_now = datetime.now().astimezone() if now is None else now
+    now = _timestamp(local_now)
     if now is None:
         raise ValueError("now 需要有效的 ISO 8601 时间")
+    local_hour = (datetime.fromisoformat(local_now) if isinstance(local_now, str) else local_now).hour
+    current_bucket = telemetry.time_bucket(local_hour) if spec.mode != "random" else None
     with transaction(conn, write=False):
         if tracks is None:
             tracks = catalog.tracks(conn)
@@ -763,7 +823,7 @@ def generate(conn, spec, *, now=None, tracks=None) -> dict:
             if (spec.year_from is not None and year < spec.year_from
                     or spec.year_to is not None and year > spec.year_to):
                 continue
-        score, reasons, scene_evidence = _score(item, spec, playlists, profile, now)
+        score, reasons, scene_evidence = _score(item, spec, playlists, profile, now, current_bucket)
         tie_break = _rotation(seed, track["key"]) if seed else 0.0
         if spec.mode == "random":
             score += 8 * tie_break

@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import audio_features, catalog, db
+from . import audio_features, catalog, collections, db
 from .mix_spec import normalize
 
 _PLAYLIST_CATEGORIES = {
@@ -115,12 +115,15 @@ def aliases(track):
     return tuple(dict.fromkeys(key for key in (track["key"], track["nav_key"]) if key))
 
 
-def playlist_name(row):
-    name = normalize(_AI_PREFIX.sub("", normalize(row["name"])))
-    if (not row["liked"] and name and not _EXCLUDED_PREFIX.match(name)
-            and not (_NOISE & set(_CATEGORY_SEPARATOR.split(name)))):
+def _category_name(name):
+    name = normalize(_AI_PREFIX.sub("", normalize(name)))
+    if name and not _EXCLUDED_PREFIX.match(name) and not (_NOISE & set(_CATEGORY_SEPARATOR.split(name))):
         return name
     return ""
+
+
+def playlist_name(row):
+    return "" if row["liked"] else _category_name(row["name"])
 
 
 def _playlist_categories(name):
@@ -146,6 +149,14 @@ def _playlist_categories(name):
     return ()
 
 
+def _from_name(name):
+    return (
+        category
+        for token in _CATEGORY_SEPARATOR.split(_category_name(name))
+        for category in _playlist_categories(token)
+    )
+
+
 def table_exists(conn, name):
     return conn.execute(
         "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?", (name,)
@@ -167,19 +178,27 @@ def _evidence(tag, group, source, confidence, reason, **details):
     }
 
 
-def labels(track, annotations, suggestion_rows, metrics):
+def labels(track, annotations, suggestion_rows, metrics=None, *, user_collections=()):
     """Return evidence rows with provenance. Aliases share suggestions and observations."""
     observed = defaultdict(set)
     for row in track["memberships"]["history"]:
-        name = playlist_name(row)
+        if row["liked"]:
+            continue
         scope = "playlist_current" if row["current"] else "playlist_history"
-        for token in _CATEGORY_SEPARATOR.split(name):
-            for category in _playlist_categories(token):
-                observed[(*category, scope)].add(row["name"])
+        for category in _from_name(row["name"]):
+            observed[(*category, scope)].add(row["name"])
     result = [
         _evidence(tag, group, scope, 0.95, "QQ 歌单名称匹配分类词汇", playlists=sorted(names))
         for (group, tag, scope), names in sorted(observed.items())
     ]
+    collection_evidence = defaultdict(set)
+    for name in user_collections:
+        for category in _from_name(name):
+            collection_evidence[category].add(name)
+    result.extend(
+        _evidence(tag, group, "collection", 0.92, "个人收藏集名称匹配分类词汇", evidence=min(names))
+        for (group, tag), names in sorted(collection_evidence.items())
+    )
     genres = {normalize(value): value.strip() for value in re.split(r"[,;，；/]", track["genre"] or "")
               if normalize(value)}
     result.extend(_evidence(tag, "style", "genre", 1.0, "Navidrome 流派字段")
@@ -341,6 +360,7 @@ def classify_command(args, conn):
         annotation_rows = mixes._annotation_rows(conn, datetime.now(UTC))
         proposed = suggestions(conn)
         audio = audio_features.cached(conn)
+        memberships = collections.track_memberships(conn, tracks)
         groups = defaultdict(Counter)
         items = []
         matched = 0
@@ -348,7 +368,8 @@ def classify_command(args, conn):
         for track in sorted(tracks, key=lambda row: row["key"]):
             active = [row for alias in aliases(track) for row in annotation_rows[alias] if row["enabled"]]
             metrics = audio_features.cached_metrics(track, audio)
-            evidence = labels(track, active, proposed, metrics)
+            evidence = labels(track, active, proposed, metrics,
+                              user_collections=(row["name"] for row in memberships.get(track["key"], ())))
             unclassified += not evidence
             by_group = {(row["group"], normalize(row["tag"])) for row in evidence}
             for group, tag in by_group:
@@ -382,7 +403,7 @@ def render_classification(result):
     }
     sources = {
         "manual": "手工", "ai": "AI 建议", "audio": "音频分析", "genre": "文件流派",
-        "playlist_current": "当前歌单", "playlist_history": "历史歌单",
+        "playlist_current": "当前歌单", "playlist_history": "历史歌单", "collection": "个人收藏集",
     }
     lines = [f"曲目 {result['total']} 首 · 已分类 {result['classified']} · 未分类 {result['unclassified']}"]
     for group, counts in result["groups"].items():
@@ -392,6 +413,8 @@ def render_classification(result):
         lines.append(f"{item['key']}  {item['title']}  {' / '.join(item['artists'])}")
         for row in item["labels"]:
             detail = " · " + "、".join(row["playlists"]) if "playlists" in row else ""
+            if row["source"] == "collection":
+                detail = f" · {row['evidence']}"
             source = sources.get(row["source"], row["source"])
             lines.append(f"  {row['tag']} [{source} {row['confidence']:g}] {row['reason']}{detail}")
     if result["next_offset"] is not None:

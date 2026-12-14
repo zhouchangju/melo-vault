@@ -22,8 +22,8 @@ Melo Vault separates personal catalog state from media playback:
 
 - [catalog.md](catalog.md): Private SQLite catalog commands, QQ snapshot import, recording version matching, and export.
 - [navidrome.md](navidrome.md): Navidrome OpenSubsonic connector configuration, sync behavior, and playlist publication safety.
-- [listening.md](listening.md): Building and installing the `melo-listening` WASI plugin and importing local playback logs.
-- [mixes.md](mixes.md): Chinese mix expressions, JSON `MixSpec` reference, contextual feedback, and saved rules.
+- [listening.md](listening.md): WASI plugin setup, local playback logs, player sessions, and listening profiles.
+- [mixes.md](mixes.md): Chinese mix expressions, JSON `MixSpec` reference, behavioral ranking, private collections, and contextual feedback.
 - [flow.md](flow.md): Daily refresh, AI-assisted curation (`context`, `curate`, `explain`, `history`), and verification workflow.
 - [organize.md](organize.md): Automatic playlist classification, AI tag suggestions, and bounded local ffmpeg audio analysis.
 
