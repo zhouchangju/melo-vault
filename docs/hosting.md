@@ -55,6 +55,40 @@ sock=/run/melo-net/tailscaled.sock
 
 使用 Tailscale Serve 时要区分 `.ts.net` 站点和上面的自有域名入口。只启用需要的访问方式。
 
+## 发布代码更新
+
+本机仓库推送 `main` 后，通过 `git archive` 导出干净的 `melo_vault` 目录，解压到服务端 `/opt/melo-vault/releases/<rev>`，对齐 `root:melovault` 与 `750`/`640` 权限，验证独立 Python 导入通过后原子切换 `/opt/melo-vault/current` 并重启 `melo-relay.service`。
+
+本机私有的目标主机与公网验证地址保存在仓库根目录已被 `.gitignore` 忽略的 `.env.deploy`（权限 `0600`，不要提交）：
+
+```sh
+MELO_DEPLOY_TARGET="root@<server-host>"
+MELO_DEPLOY_ORIGIN="https://<music-domain>"
+```
+
+发布命令模板：
+
+```sh
+set -a && source .env.deploy && set +a
+REL="release-$(git rev-parse --short=12 HEAD)"
+git archive --format=tar HEAD melo_vault | ssh -o BatchMode=yes "$MELO_DEPLOY_TARGET" "set -euo pipefail
+dir=/opt/melo-vault/releases/$REL
+rm -rf \"\$dir\" && mkdir -p \"\$dir\"
+tar -xf - -C \"\$dir\"
+chown -R root:melovault \"\$dir\"
+find \"\$dir\" -type d -exec chmod 750 {} +
+find \"\$dir\" -type f -exec chmod 640 {} +
+cd \"\$dir\"
+/opt/melo-vault/python/bin/python3.12 -Bs -c 'import melo_vault.relay, melo_vault.relay_state, melo_vault.cli; print(\"import ok\")'
+ln -sfn \"releases/$REL\" /opt/melo-vault/current.new
+mv -Tf /opt/melo-vault/current.new /opt/melo-vault/current
+systemctl restart melo-relay.service
+systemctl is-active melo-navidrome.service melo-relay.service
+readlink /opt/melo-vault/current"
+```
+
+如果本次改动新增了前端静态文件或新的 `/api/*` 路径，还要同步检查并重载反向代理配置（如 OpenResty 站点配置，改前先备份）。发布后在服务端验证公网入口返回码（静态资源 `200`，未登录 API `401`）与 `journalctl -u melo-relay.service -n 20 --no-pager`。需要回滚时将 `/opt/melo-vault/current` 原子切回上一版目录并重启 `melo-relay.service`。
+
 ## 日常维护
 
 在 Mac 上用[原文件增量同步](sync-originals.md)添加歌曲。同一路径内容发生变化时，先人工确认录音版本。增量工具不会删除云端曲目。同步后检查可用空间和服务状态。

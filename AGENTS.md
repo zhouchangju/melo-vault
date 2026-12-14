@@ -86,5 +86,6 @@ Optional environment variables for browser tests are `MELO_CHROMIUM` (path to Ch
 ## Repository hygiene
 
 - Never commit personal music files, lyric sidecars, QQ snapshots, SQLite databases, logs, credentials, or real private hostnames/IPs.
+- Linux server release steps live in [docs/hosting.md](docs/hosting.md). Keep machine-specific deployment targets (`MELO_DEPLOY_TARGET`, `MELO_DEPLOY_ORIGIN`) only in the gitignored local `.env.deploy` (`0600`), never in tracked files.
 - Use synthetic fixtures in `tests/`. Keep tests hermetic so they never read `~/.melo-vault` or `~/Music`.
 - Update relevant files in `docs/` and `CHANGELOG.md` when adding user-facing commands, API fields, or behavioral changes.
