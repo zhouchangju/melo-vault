@@ -20,6 +20,7 @@ def _memberships(track):
 
 
 def _context_row(track, evidence):
+    tel = evidence.telemetry
     return {
         field: track[field]
         for field in ("key", "title", "artists", "album", "year", "duration", "genre", "rating", "starred")
@@ -29,6 +30,15 @@ def _context_row(track, evidence):
         "play_count": evidence.plays if evidence.plays or track["play_count"] is not None else None,
         "last_played": evidence.last_played.isoformat() if evidence.last_played else None,
         "early_stops": evidence.early_stops,
+        "collections": list(evidence.collections),
+        "feedback_history_count": evidence.feedback_history_count,
+        "behavior": {
+            field: tel[field]
+            for field in (
+                "sessions", "online_plays", "offline_plays", "total_listened_ms", "completion_rate",
+                "quick_skips", "replays", "seek_backs", "lyrics_views", "time_buckets", "scene_plays",
+            )
+        } if tel.get("sessions") else None,
         "tags": sorted({row["tag"] for row in evidence.annotations if row["tag"]}),
         "classification": evidence.classification,
         "audio": evidence.audio,
@@ -48,19 +58,28 @@ def context_command(args, conn):
     now = datetime.now(UTC)
     with db.transaction(conn, write=False):
         library = catalog.tracks(conn, server_key=args.server_key)
+        server_key = mixes._evidence_server(
+            conn, {row["server_key"] for row in library if row["server_key"] is not None}, args.server_key,
+        )
         tracks = {row["key"]: row for row in library}
         selected = sorted(tracks)
         warnings = []
         reasons = {}
+        include_local = args.server_key is None
         if spec is not None:
-            result = mixes.generate(conn, spec.json() | {"scene": scene}, now=now, tracks=library)
+            result = mixes.generate(
+                conn, spec.json() | {"scene": scene}, now=now.astimezone(), tracks=library,
+                server_key=server_key, include_local=include_local,
+            )
             reasons = {row["key"]: row["reasons"] for row in result["items"]}
             selected = list(reasons)
             warnings = result["warnings"]
         end = args.offset + args.limit
         batch = [tracks[key] for key in selected[args.offset:end]]
         current = MixSpec.validate(spec.json() | {"scene": scene}) if spec else MixSpec(scene=scene)
-        collected = mixes.collect_evidence(conn, batch, current, now)
+        collected = mixes.collect_evidence(
+            conn, batch, current, now, server_key=server_key, include_local=include_local,
+        )
 
     items = []
     for row in batch:

@@ -18,7 +18,7 @@ import stat
 import time
 import unicodedata
 from collections import deque
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,7 +27,7 @@ from threading import Event, Lock
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
-from . import audio_index, catalog, db, lyrics, relay_state
+from . import audio_index, catalog, collections, db, lyrics, mixes, relay_state, telemetry
 from .mix_spec import (
     NO_RECORDING_YEARS,
     MixSpec,
@@ -45,6 +45,7 @@ _STATIC = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/lyrics.js": ("lyrics.js", "text/javascript; charset=utf-8"),
     "/offline.js": ("offline.js", "text/javascript; charset=utf-8"),
+    "/telemetry.js": ("telemetry.js", "text/javascript; charset=utf-8"),
     "/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
     "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
@@ -53,6 +54,7 @@ _WEB = Path(__file__).with_name("web")
 _SESSION = "melo_relay_session"
 _SESSION_TTL = 12 * 60 * 60
 _MAX_BODY = 64 * 1024
+_MAX_TRANSPORT_BODY = 512 * 1024
 _PLAYABLE_LIMIT = 100
 _LOGIN_ATTEMPTS = 8
 _TAILSCALE_V4 = ipaddress.ip_network("100.64.0.0/10")
@@ -64,6 +66,27 @@ _PUBLIC_HTTPS_ORIGIN = re.compile(
 _BYTE_RANGE = re.compile(r"bytes=(\d{0,18})-(\d{0,18})", re.ASCII)
 _CONTENT_RANGE = re.compile(r"bytes (\d{1,18})-(\d{1,18})/(\d{1,18})", re.ASCII)
 _UNSATISFIED_RANGE = re.compile(r"bytes \*/\d{1,18}", re.ASCII)
+
+_COLLECTION_FIELDS = {
+    "create": ({"name"}, {"description"}),
+    "rename": ({"collection_id", "name"}, {"description"}),
+    "delete": ({"collection_id"}, set()),
+    "add": ({"collection_id", "key"}, {"note"}),
+    "remove": ({"collection_id", "key"}, set()),
+}
+
+
+def _track_stats(track, global_actions, nav, sessions):
+    online = max(track["play_count"] or 0, nav.get("plays", 0), sessions.get("online_plays", 0))
+    dates = (track["last_played"], nav.get("last_seen"), sessions.get("last_played"))
+    return {
+        "play_count": online + sessions.get("offline_plays", 0),
+        "last_played": max(filter(None, dates), key=datetime.fromisoformat, default=None),
+        "completion_rate": sessions.get("completion_rate"),
+        "liked": "like" in global_actions or (
+            "dislike" not in global_actions and bool(track["liked"] or track["starred"])
+        ),
+    }
 
 
 def _resolved_mix_spec(conn, raw):
@@ -270,6 +293,7 @@ class RelayServer(ThreadingHTTPServer):
             relay_state.initialize(conn)
         self.sessions = Sessions(self.home / "listener.password")
         self.transport_lock = Lock()
+        self.star_lock = Lock()
         self.client = self._client()
         identity = [self.client.server_key, self.client.username] if self.client else []
         self.account = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
@@ -451,18 +475,26 @@ class RelayHandler(BaseHTTPRequestHandler):
         operations = {
             ("GET", "/api/cache-index"): self._cache_index,
             ("GET", "/api/home"): self._home,
+            ("GET", "/api/insights"): self._insights,
+            ("GET", "/api/collections"): self._list_collections,
             ("GET", "/api/state"): self._state,
             ("POST", "/api/mix"): self._mix,
             ("POST", "/api/mixes/save"): self._save_mix,
             ("POST", "/api/preferences"): self._preferences,
             ("POST", "/api/feedback"): self._feedback,
+            ("POST", "/api/telemetry"): self._record_telemetry,
+            ("POST", "/api/track-meta"): self._track_meta,
+            ("POST", "/api/annotations"): self._annotations,
+            ("POST", "/api/collections"): self._change_collection,
+            ("POST", "/api/collections/tracks"): self._collection_tracks,
             ("POST", "/api/sync"): self._sync,
             ("POST", "/api/transport"): self._transport,
         }
         operation = operations.get((method, path))
         if operation is None:
             raise RequestError(404, "请求地址不存在")
-        body = self._body() if method == "POST" else {}
+        max_bytes = _MAX_TRANSPORT_BODY if path == "/api/transport" else _MAX_BODY
+        body = self._body(max_bytes=max_bytes) if method == "POST" else {}
         if method == "POST" and not self.server.sessions.authorized(token, self.host):
             raise RequestError(401, "请先登录")
         with closing(db.connect(self.server.home)) as conn:
@@ -471,7 +503,10 @@ class RelayHandler(BaseHTTPRequestHandler):
 
                 listening.catch_up(conn, self.server.home, self.server.client)
             result = operation(conn, body)
-        self._json(result)
+        if path == "/api/home" and self.server.client is not None:
+            self._json(result, **{"X-Melo-Telemetry-Scope": self.server.account})
+        else:
+            self._json(result)
 
     def _token(self):
         cookies = self.headers.get_all("Cookie", [])
@@ -490,7 +525,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         age = _SESSION_TTL if token else 0
         return {"Set-Cookie": f"{_SESSION}={token}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict{secure}"}
 
-    def _body(self):
+    def _body(self, *, max_bytes=_MAX_BODY):
         if self.headers.get_all("Transfer-Encoding"):
             raise RequestError(400, "请求编码无效")
         if len(self.headers.get_all("Content-Type", [])) != 1 or self.headers.get_content_type() != "application/json":
@@ -499,7 +534,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
             raise RequestError(400, "请求长度无效")
         length = int(lengths[0])
-        if length > _MAX_BODY:
+        if length > max_bytes:
             raise RequestError(413, "请求内容过长")
         try:
             raw = self.rfile.read(length)
@@ -612,7 +647,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             spec = _resolved_mix_spec(conn, raw)
             spec["limit"] = min(limit, spec["limit"])
             spec["playable_only"] = playable_only or spec["playable_only"]
-            result = mixes.generate(conn, spec, tracks=tracks)
+            client = self.server.client
+            result = mixes.generate(conn, spec, tracks=tracks, server_key=client.server_key if client else "")
         except RequestError:
             raise
         except ValueError as error:
@@ -662,11 +698,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                 raise RequestError(422, "选歌规则无效，请重新选歌") from None
             return saved | {"mixes": mixes.names(conn)}
 
-    def _feedback_tracks(self, conn, keys):
+    def _feedback_tracks(self, conn, keys, *, account_only=False):
         if not keys:
             return {}
         client = self.server.client
-        tracks = catalog.tracks(conn, server_key=client.server_key if client else "")
+        server_key = client.server_key if client else ""
+        load = catalog.account_recordings if account_only else catalog.tracks
+        tracks = load(conn, server_key=server_key)
         by_key = {}
         for track in tracks:
             by_key[track["key"]] = track
@@ -689,8 +727,9 @@ class RelayHandler(BaseHTTPRequestHandler):
         except ValueError:
             raise RequestError(400, "请求场景无效") from None
         with db.transaction(conn, write=False):
+            client = self.server.client
             tracks = self._feedback_tracks(conn, keys)
-            return {"states": mixes.preferences(conn, tracks, scene=scene)}
+            return {"states": mixes.preferences(conn, tracks, scene=scene, server_key=client.server_key if client else "")}
 
     def _feedback(self, conn, body):
         from . import mixes
@@ -705,20 +744,255 @@ class RelayHandler(BaseHTTPRequestHandler):
         scene = text(body, "scene", 120, default="", empty=True)
         note = text(body, "note", 500, default="", empty=True)
         days = integer(body, "days", 1, 365) if "days" in body else None
-        with db.transaction(conn):
-            track = self._feedback_tracks(conn, [key])[key]
-            options = {}
-            if enabled is not None:
-                options["enabled"] = enabled
-            if track["qq_mid"] is not None:
-                options["track"] = track
-            try:
-                result = mixes.feedback(conn, key, action, scene=scene, note=note, days=days, **options)
-            except ValueError:
-                raise RequestError(422, "无法保存反馈，请检查反馈条件") from None
+        client = self.server.client
+        sync_star = bool(client and not normalize(scene) and action in ("like", "dislike"))
+        with self.server.star_lock if sync_star else nullcontext():
+            with db.transaction(conn):
+                track = self._feedback_tracks(conn, [key])[key]
+                options = {"server_key": client.server_key if client else ""}
+                if enabled is not None:
+                    options["enabled"] = enabled
+                if track["qq_mid"] is not None:
+                    options["track"] = track
+                try:
+                    result = mixes.feedback(conn, key, action, scene=scene, note=note, days=days, **options)
+                except ValueError:
+                    raise RequestError(422, "无法保存反馈，请检查反馈条件") from None
+            if sync_star and track["nav_id"] and not track["missing"]:
+                if action == "like" and enabled is not False:
+                    self._sync_star(conn, client, track, starred=True)
+                elif (action == "like" and result.get("removed")) or (action == "dislike" and enabled is not False):
+                    self._sync_star(conn, client, track, starred=False)
         if enabled is not None:
             return result
         return {"ok": True}
+
+    def _sync_star(self, conn, client, track, *, starred):
+        from .navidrome import _get_song
+
+        nav_id = track["nav_id"]
+        recording = catalog.publication_recordings(conn, client.server_key, (nav_id,)).get(nav_id)
+        if recording is None or recording["nav_key"] != track["nav_key"]:
+            return
+        try:
+            song = _get_song(client, nav_id, expected=recording, allow_retired=True)
+            if song is None or not catalog.publication_identity_matches(recording, song):
+                return
+            client.call("star" if starred else "unstar", id=nav_id)
+        except (OSError, ValueError):
+            return
+        with db.transaction(conn):
+            conn.execute("""
+                UPDATE nav_track SET starred = ? WHERE server_key = ? AND nav_id = ? AND nav_key = ?
+            """, (starred, client.server_key, track["nav_id"], track["nav_key"]))
+
+    def _record_telemetry(self, conn, body):
+        events = body.get("events")
+        if body.keys() != {"events"} or not isinstance(events, list) or len(events) > 50:
+            raise RequestError(400, "请提供最多 50 条播放会话")
+        client = self.server.client
+        if client is None:
+            raise RequestError(422, "请先配置音乐服务")
+        scopes = self.headers.get_all("X-Melo-Telemetry-Scope", [])
+        if scopes and scopes != [self.server.account]:
+            raise RequestError(409, "播放会话所属的音乐账号已变更")
+        try:
+            with db.transaction(conn):
+                return telemetry.record_batch(conn, client.server_key, events)
+        except ValueError:
+            raise RequestError(400, "播放会话数据无效") from None
+
+    def _recording_stats(self, conn, tracks):
+        from . import listening
+
+        client = self.server.client
+        server_key = client.server_key if client else ""
+        nav = listening.signals(conn, client.server_key) if client else {}
+        sessions = telemetry.signals(conn, client.server_key) if client else {}
+        preferences = mixes.preferences(conn, tracks, server_key=server_key)
+        return {
+            key: _track_stats(track, preferences[key]["global"], nav.get(track["nav_id"], {}), sessions.get(key, {}))
+            for key, track in tracks.items()
+        }
+
+    def _active_annotations(self, conn, tracks):
+        client = self.server.client
+        server_key = client.server_key if client else ""
+        aliases = catalog.recording_aliases(conn, tracks.values())
+        notes = {}
+        for alias, rows in mixes._annotation_rows(conn, datetime.now(UTC), server_key=server_key).items():
+            if (track := aliases.get(alias)) is not None:
+                notes.setdefault(track["key"], []).extend(
+                    {field: row[field] for field in ("annotation_id", "tag", "scene", "note")}
+                    for row in rows if row["enabled"]
+                )
+        return notes
+
+    def _insights(self, conn, body):
+        client = self.server.client
+        server_key = client.server_key if client else ""
+        with db.transaction(conn, write=False):
+            tracks = catalog.account_recordings(conn, server_key)
+            rows = self._catalog(conn, tracks=tracks)
+            stats = self._recording_stats(conn, {track["key"]: track for track in tracks})
+            items = [row | stats[key] for key, row in rows.items()]
+            annotated = self._active_annotations(conn, {track["key"]: track for track in tracks})
+            profile = telemetry.profile(conn, server_key)
+            folders = collections.list_collections(conn, server_key=server_key, tracks=tracks)
+
+        def recency(row):
+            return -datetime.fromisoformat(row["last_played"]).timestamp() if row["last_played"] else float("inf")
+
+        liked = sorted((row for row in items if row["liked"]),
+                       key=lambda row: (recency(row), -row["play_count"], row["key"]))
+        recent = sorted((row for row in items if row["last_played"]),
+                        key=lambda row: (recency(row), row["key"]))
+        top = sorted((row for row in items if row["play_count"] > 0),
+                     key=lambda row: (-row["play_count"], recency(row), row["key"]))
+        summary = {field: profile[field] for field in (
+            "total_listened_ms", "offline_plays", "avg_completion_rate", "time_buckets", "top_scenes",
+        )}
+        summary.update(total_plays=sum(row["play_count"] for row in items), liked_count=len(liked),
+                       annotated_count=sum(bool(rows) for rows in annotated.values()), collections_count=len(folders))
+        return {
+            "summary": summary, "liked_tracks": liked[:100], "recent_tracks": recent[:50],
+            "top_tracks": top[:50], "collections": folders,
+        }
+
+    def _track_meta(self, conn, body):
+        keys = body.get("keys")
+        if body.keys() != {"keys"} or not isinstance(keys, list) or len(keys) > _PLAYABLE_LIMIT:
+            raise RequestError(400, "请提供最多 100 个曲目标识")
+        keys = [text({"key": key}, "key", 256) for key in keys]
+        if not keys:
+            return {"meta": {}}
+        with db.transaction(conn, write=False):
+            requested = self._feedback_tracks(conn, keys, account_only=True)
+            tracks = {row["key"]: row for row in requested.values()}
+            stats = self._recording_stats(conn, tracks)
+            notes = self._active_annotations(conn, tracks)
+            client = self.server.client
+            memberships = collections.track_memberships(conn, tracks, server_key=client.server_key if client else "")
+            return {"meta": {
+                key: stats[row["key"]] | {
+                    "annotations": notes.get(row["key"], []),
+                    "collections": memberships.get(row["key"], []),
+                }
+                for key, row in requested.items()
+            }}
+
+    def _annotations(self, conn, body):
+        key = text(body, "key", 256)
+        client = self.server.client
+        server_key = client.server_key if client else ""
+        if body.keys() == {"key", "annotation_id", "enabled"}:
+            annotation_id = integer(body, "annotation_id", 1, 2**63 - 1)
+            enabled = boolean(body, "enabled")
+            with db.transaction(conn):
+                track = self._feedback_tracks(conn, [key], account_only=True)[key]
+                notes = mixes._annotation_rows(conn, datetime.now(UTC), server_key=server_key)
+                if not any(row["annotation_id"] == annotation_id
+                           for alias in (track["key"], track["nav_key"]) for row in notes[alias]):
+                    raise RequestError(404, "找不到此曲目的标注")
+                return mixes.set_annotation_enabled(
+                    conn, key, annotation_id, enabled=enabled, server_key=server_key,
+                )
+        if body.keys() - {"key", "tags", "scene", "note"}:
+            raise RequestError(400, "标注请求字段无效")
+        tags = body.get("tags", [])
+        if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+            raise RequestError(400, "标签需要文字数组")
+        scene = text(body, "scene", 120, default="", empty=True)
+        note = text(body, "note", 1000, default="", empty=True)
+        with db.transaction(conn):
+            self._feedback_tracks(conn, [key], account_only=True)
+            try:
+                return mixes.annotate(conn, key, tags=tags, scene=scene, note=note, server_key=server_key)
+            except ValueError:
+                raise RequestError(422, "无法保存标注，请检查标签或备注") from None
+
+    def _list_collections(self, conn, body):
+        client = self.server.client
+        server_key = client.server_key if client else ""
+        with db.transaction(conn, write=False):
+            tracks = catalog.account_recordings(conn, server_key)
+            return {"collections": collections.list_collections(conn, server_key=server_key, tracks=tracks)}
+
+    def _change_collection(self, conn, body):
+        action = text(body, "action", 16)
+        if action not in _COLLECTION_FIELDS:
+            raise RequestError(400, "收藏夹操作无效")
+        required, optional = _COLLECTION_FIELDS[action]
+        fields = body.keys() - {"action"}
+        if not required <= fields <= required | optional:
+            raise RequestError(400, "收藏夹请求字段无效")
+        client = self.server.client
+        server_key = client.server_key if client else ""
+        with db.transaction(conn):
+            collection_id = text(body, "collection_id", 200) if "collection_id" in required else None
+            if collection_id is not None:
+                self._get_collection(conn, collection_id, server_key=server_key)
+            try:
+                if action in ("create", "rename"):
+                    name = text(body, "name", 200)
+                    description = {"description": text(body, "description", 1000, empty=True)} if "description" in fields else {}
+                    if action == "create":
+                        result = collections.create(conn, name, server_key=server_key, **description)
+                    else:
+                        result = collections.rename(conn, collection_id, name, server_key=server_key, **description)
+                    if result["items"]:
+                        entries = self._collection_entries(conn, result, server_key)
+                        result["items"] = [entry for _, entry in entries.values()]
+                        result["track_count"] = len(entries)
+                elif action == "delete":
+                    result = collections.delete(conn, collection_id, server_key=server_key)
+                else:
+                    key = text(body, "key", 256)
+                    self._feedback_tracks(conn, [key], account_only=True)
+                    if action == "add":
+                        note = text(body, "note", 1000, default="", empty=True)
+                        result = collections.add_track(conn, collection_id, key, note=note, server_key=server_key)
+                    else:
+                        result = collections.remove_track(conn, collection_id, key, server_key=server_key)
+            except RequestError:
+                raise
+            except ValueError:
+                raise RequestError(422, "无法更新收藏夹，请检查名称或内容") from None
+            return result | self._list_collections(conn, {})
+
+    def _get_collection(self, conn, collection_id, *, server_key):
+        try:
+            return collections.get(conn, collection_id, server_key=server_key)
+        except ValueError:
+            raise RequestError(404, "找不到收藏夹") from None
+
+    def _collection_entries(self, conn, folder, server_key):
+        tracks = catalog.account_recordings(conn, server_key)
+        aliases = catalog.recording_aliases(conn, tracks)
+        entries = {}
+        for entry in folder["items"]:
+            if (track := aliases.get(entry["track_key"])) is not None:
+                entries.setdefault(track["key"], (track, entry))
+        return entries
+
+    def _collection_tracks(self, conn, body):
+        if body.keys() != {"collection_id"}:
+            raise RequestError(400, "请提供收藏夹标识")
+        collection_id = text(body, "collection_id", 200)
+        client = self.server.client
+        server_key = client.server_key if client else ""
+        with db.transaction(conn, write=False):
+            folder = self._get_collection(conn, collection_id, server_key=server_key)
+            entries = self._collection_entries(conn, folder, server_key)
+            del folder["items"]
+            folder["track_count"] = len(entries)
+            roster = {key: track for key, (track, _) in entries.items()}
+            rows = self._catalog(conn, tracks=roster.values())
+            stats = self._recording_stats(conn, roster)
+            return {"collection": folder, "items": [
+                rows[key] | stats[key] | {"added_at": entry["added_at"], "note": entry["note"]}
+                for key, (_, entry) in entries.items()
+            ]}
 
     def _sync(self, conn, body):
         from . import listening, navidrome

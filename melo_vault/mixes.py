@@ -6,11 +6,11 @@ import os
 import re
 import stat
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import audio_features, catalog, listening, organize
+from . import audio_features, catalog, collections, listening, organize, telemetry
 from .db import transaction
 from .mix_rules import INSTRUMENTAL, Cue, feature_cue, scene_hint
 from .mix_spec import (
@@ -51,9 +51,9 @@ def _keys(track):
     return tuple(dict.fromkeys(key for key in (track["key"], track["nav_key"]) if key))
 
 
-def _resolve_track(conn, key):
+def _resolve_track(conn, key, *, server_key=None):
     key = require_text(key, "曲目标识")
-    tracks = catalog.tracks(conn)
+    tracks = catalog.tracks(conn, server_key=server_key)
     for track in tracks:
         if key in _keys(track):
             return track
@@ -117,7 +117,68 @@ def names(conn) -> list[str]:
     return [row["name"] for row in conn.execute("SELECT name FROM mix_saved ORDER BY name")]
 
 
-def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, track=None) -> dict:
+def _feedback_scope(conn):
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(mix_feedback)")}
+    if columns:
+        return "server_key" if "server_key" in columns else "''"
+    return None
+
+
+def _ensure_feedback_table(conn):
+    scope = _feedback_scope(conn)
+    if scope == "server_key":
+        return
+    if scope is not None:
+        conn.execute("ALTER TABLE mix_feedback RENAME TO mix_feedback_legacy")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS mix_feedback (
+            server_key TEXT NOT NULL DEFAULT '',
+            track_key TEXT NOT NULL, scene TEXT NOT NULL, slot TEXT NOT NULL,
+            action TEXT NOT NULL, note TEXT NOT NULL, recorded_at TEXT NOT NULL,
+            expires_at TEXT,
+            PRIMARY KEY (server_key, track_key, scene, slot)
+        )
+    """)
+    if scope is not None:
+        conn.execute("""
+            INSERT INTO mix_feedback (server_key, track_key, scene, slot, action, note, recorded_at, expires_at)
+            SELECT COALESCE((SELECT server_key FROM nav_track WHERE nav_key = mix_feedback_legacy.track_key), ''),
+                   track_key, scene, slot, action, note, recorded_at, expires_at
+            FROM mix_feedback_legacy
+        """)
+        conn.execute("DROP TABLE mix_feedback_legacy")
+
+
+def _annotation_scope(conn):
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(mix_annotation)")}
+    if columns:
+        return "server_key" if "server_key" in columns else "''"
+    return None
+
+
+def _ensure_annotation_table(conn):
+    scope = _annotation_scope(conn)
+    if scope is None:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS mix_annotation (
+                annotation_id INTEGER PRIMARY KEY,
+                server_key TEXT NOT NULL DEFAULT '',
+                track_key TEXT NOT NULL, scene TEXT NOT NULL, tag TEXT NOT NULL,
+                note TEXT NOT NULL, recorded_at TEXT NOT NULL
+            )
+        """)
+    elif scope != "server_key":
+        conn.execute("ALTER TABLE mix_annotation ADD COLUMN server_key TEXT NOT NULL DEFAULT ''")
+        conn.execute("""
+            UPDATE mix_annotation
+            SET server_key = COALESCE((SELECT server_key FROM nav_track WHERE nav_key = mix_annotation.track_key), '')
+            WHERE server_key = ''
+        """)
+
+
+def feedback(
+    conn, key, action, *, scene="", note="", days=None, enabled=None, track=None, server_key="",
+) -> dict:
     """Record feedback for one recording and scene, or explicitly set or remove an action."""
     if not isinstance(action, str) or action not in (*_ACTION_SLOT, "reset"):
         raise ValueError("反馈动作需要 like、dislike、snooze、skip、fit、avoid 或 reset")
@@ -134,27 +195,22 @@ def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, t
     with transaction(conn):
         scoped_track = track is not None
         if track is None:
-            track = _resolve_track(conn, key)
+            track = _resolve_track(conn, key, server_key=server_key or None)
+        scope = server_key or ""
         now = datetime.now(UTC)
         expires = (now + timedelta(days=days)).isoformat() if days is not None else None
         aliases = _keys(track)
         placeholders = ", ".join("?" for _ in aliases)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS mix_feedback (
-                track_key TEXT NOT NULL, scene TEXT NOT NULL, slot TEXT NOT NULL,
-                action TEXT NOT NULL, note TEXT NOT NULL, recorded_at TEXT NOT NULL,
-                expires_at TEXT,
-                PRIMARY KEY (track_key, scene, slot)
-            )
-        """)
-        condition = f"track_key IN ({placeholders}) AND scene = ?"
+        _ensure_feedback_table(conn)
+        scoped, scope_params = _scope_clause("server_key", scope)
+        condition = f"{scoped} AND track_key IN ({placeholders}) AND scene = ?"
         target = track["nav_key"] if scoped_track and track["nav_key"] else track["key"]
         if action == "reset":
-            changed = conn.execute(f"DELETE FROM mix_feedback WHERE {condition}", (*aliases, scene)).rowcount
+            changed = conn.execute(f"DELETE FROM mix_feedback WHERE {condition}", (*scope_params, *aliases, scene)).rowcount
         else:
             slot = _ACTION_SLOT[action]
             condition += " AND slot = ?"
-            params = (*aliases, scene, slot)
+            params = (*scope_params, *aliases, scene, slot)
             if enabled is not None:
                 rows = conn.execute(f"SELECT * FROM mix_feedback WHERE {condition}", params)
                 current = _active_feedback(rows, {scene}, now).get((scene, slot))
@@ -164,14 +220,15 @@ def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, t
             changed = conn.execute(f"DELETE FROM mix_feedback WHERE {condition}", params).rowcount
             if enabled is not False:
                 conn.execute("""
-                    INSERT INTO mix_feedback (track_key, scene, slot, action, note, recorded_at, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (target, scene, slot, action, note, now.isoformat(), expires))
+                    INSERT INTO mix_feedback (server_key, track_key, scene, slot, action, note, recorded_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (scope, target, scene, slot, action, note, now.isoformat(), expires))
                 changed = True
         if changed:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS mix_feedback_history (
                     event_id INTEGER PRIMARY KEY,
+                    server_key TEXT NOT NULL DEFAULT '',
                     track_key TEXT NOT NULL,
                     scene TEXT NOT NULL,
                     action TEXT NOT NULL,
@@ -181,11 +238,14 @@ def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, t
                     expires_at TEXT
                 )
             """)
+            if _history_scope(conn) != "server_key":
+                conn.execute("ALTER TABLE mix_feedback_history ADD COLUMN server_key TEXT NOT NULL DEFAULT ''")
             active = enabled is not False and action != "reset"
             conn.execute("""
-                INSERT INTO mix_feedback_history (track_key, scene, action, enabled, note, recorded_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (target, scene, action, active, note, now.isoformat(), expires if active else None))
+                INSERT INTO mix_feedback_history (
+                    server_key, track_key, scene, action, enabled, note, recorded_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (scope, target, scene, action, active, note, now.isoformat(), expires if active else None))
     if enabled is False:
         return {"ok": True, "removed": True}
     if enabled is True:
@@ -196,34 +256,50 @@ def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, t
     }
 
 
-def feedback_history(conn, key=None, *, limit=100) -> list[dict]:
+def _history_scope(conn):
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(mix_feedback_history)")}
+    if columns:
+        return "server_key" if "server_key" in columns else "''"
+    return None
+
+
+def feedback_history(conn, key=None, *, server_key=None, limit=100) -> list[dict]:
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("反馈历史条数必须在 1 到 1000 之间")
     with transaction(conn, write=False):
-        if not _table_exists(conn, "mix_feedback_history"):
+        scope = _history_scope(conn)
+        if scope is None:
             return []
-        query = "SELECT * FROM mix_feedback_history"
-        params = ()
+        query = f"""
+            SELECT event_id, track_key, scene, action, enabled, note, recorded_at, expires_at
+            FROM mix_feedback_history WHERE {scope} = ?
+        """
+        params = (server_key or "",)
         if key is not None:
             key = require_text(key, "曲目标识")
-            aliases = catalog.recording_aliases(conn, catalog.tracks(conn))
+            aliases = catalog.recording_aliases(conn, catalog.tracks(conn, server_key=server_key or None))
             track = aliases.get(key)
             if track is None:
                 track = next((row for row in aliases.values() if row["qq_mid"] == key), None)
             matching = tuple(alias for alias, row in aliases.items() if row is track) if track else (key,)
-            query += f" WHERE track_key IN ({', '.join('?' for _ in matching)})"
-            params = matching
+            query += f" AND track_key IN ({', '.join('?' for _ in matching)})"
+            params += matching
         rows = conn.execute(query + " ORDER BY event_id DESC LIMIT ?", (*params, limit))
         return [dict(row) | {"enabled": bool(row["enabled"])} for row in rows]
 
 
-def feedback_history_counts(conn) -> dict[str, int]:
-    if not _table_exists(conn, "mix_feedback_history"):
-        return {}
-    return dict(conn.execute("SELECT track_key, COUNT(*) FROM mix_feedback_history GROUP BY track_key"))
+def feedback_history_counts(conn, *, server_key=None) -> dict[str, int]:
+    with transaction(conn, write=False):
+        scope = _history_scope(conn)
+        if scope is None:
+            return {}
+        return dict(conn.execute(
+            f"SELECT track_key, COUNT(*) FROM mix_feedback_history WHERE {scope} = ? GROUP BY track_key",
+            (server_key or "",),
+        ))
 
 
-def annotate(conn, key, *, tags=None, scene="", note="") -> dict:
+def annotate(conn, key, *, tags=None, scene="", note="", server_key="") -> dict:
     """Remember user-supplied tags and notes with their recording and scene provenance."""
     scene = canonical_scene(scene)
     note = require_text(note, "备注", maximum=1000, empty=True)
@@ -232,20 +308,15 @@ def annotate(conn, key, *, tags=None, scene="", note="") -> dict:
         raise ValueError("标注需要至少一个标签或一条备注")
     recorded_at = datetime.now(UTC).isoformat()
     with transaction(conn):
-        track = _resolve_track(conn, key)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS mix_annotation (
-                annotation_id INTEGER PRIMARY KEY,
-                track_key TEXT NOT NULL, scene TEXT NOT NULL, tag TEXT NOT NULL,
-                note TEXT NOT NULL, recorded_at TEXT NOT NULL
-            )
-        """)
+        scope = server_key or ""
+        track = _resolve_track(conn, key, server_key=scope or None)
+        _ensure_annotation_table(conn)
         annotation_ids = []
         for tag in tags or ("",):
             entry = conn.execute("""
-                INSERT INTO mix_annotation (track_key, scene, tag, note, recorded_at)
-                VALUES (?, ?, ?, ?, ?)
-            """, (track["key"], scene, tag, note, recorded_at))
+                INSERT INTO mix_annotation (server_key, track_key, scene, tag, note, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (scope, track["key"], scene, tag, note, recorded_at))
             annotation_ids.append(entry.lastrowid)
     return {
         "ok": True, "key": track["key"], "scene": scene, "tags": list(tags), "note": note,
@@ -253,14 +324,34 @@ def annotate(conn, key, *, tags=None, scene="", note="") -> dict:
     }
 
 
-def _feedback_rows(conn, *, aliases=None):
+def _scope_clause(column, server_key, *, include_local=False):
+    if server_key is None:
+        return None, ()
+    if server_key == "":
+        return f"{column} = ?", ("",)
+    if include_local:
+        return f"({column} = ? OR {column} = '')", (server_key,)
+    return f"({column} = ? OR ({column} = '' AND track_key LIKE 'nav:%'))", (server_key,)
+
+
+def _feedback_rows(conn, *, aliases=None, server_key=None, include_local=False):
     rows = defaultdict(list)
-    if _table_exists(conn, "mix_feedback"):
+    scope = _feedback_scope(conn)
+    if scope is not None:
         query = "SELECT * FROM mix_feedback"
+        clauses = []
+        params = []
+        scoped, scope_params = _scope_clause(scope, server_key, include_local=include_local)
+        if scoped is not None:
+            clauses.append(scoped)
+            params.extend(scope_params)
         if aliases is not None:
             placeholders = ", ".join("?" for _ in aliases)
-            query += f" WHERE track_key IN ({placeholders})"
-        for row in conn.execute(query, tuple(aliases or ())):
+            clauses.append(f"track_key IN ({placeholders})")
+            params.extend(aliases)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        for row in conn.execute(query, tuple(params)):
             rows[row["track_key"]].append(dict(row))
     return rows
 
@@ -282,13 +373,13 @@ def _active_feedback(rows, scopes, now):
     }
 
 
-def preferences(conn, tracks, *, scene=""):
+def preferences(conn, tracks, *, scene="", server_key=None):
     """Return explicit action names for the supplied, account-scoped track mapping."""
     scene = canonical_scene(scene)
     aliases = {alias for track in tracks.values() for alias in _keys(track)}
     if not aliases:
         return {}
-    rows = _feedback_rows(conn, aliases=aliases)
+    rows = _feedback_rows(conn, aliases=aliases, server_key=server_key)
     now = datetime.now(UTC)
     states = {}
     for key, track in tracks.items():
@@ -300,9 +391,10 @@ def preferences(conn, tracks, *, scene=""):
     return states
 
 
-def _annotation_rows(conn, now):
+def _annotation_rows(conn, now, *, server_key=None, include_local=False):
     rows = defaultdict(list)
-    if not _table_exists(conn, "mix_annotation"):
+    scope = _annotation_scope(conn)
+    if scope is None:
         return rows
     enabled = {}
     if _table_exists(conn, "mix_annotation_status"):
@@ -311,20 +403,25 @@ def _annotation_rows(conn, now):
             WHERE recorded_at <= ? ORDER BY recorded_at, event_id
         """, (now.isoformat(),)):
             enabled[row["annotation_id"]] = bool(row["enabled"])
-    for row in conn.execute("""
-        SELECT * FROM mix_annotation WHERE recorded_at <= ? ORDER BY annotation_id
-    """, (now.isoformat(),)):
+    query = "SELECT * FROM mix_annotation WHERE recorded_at <= ?"
+    params = [now.isoformat()]
+    scoped, scope_params = _scope_clause(scope, server_key, include_local=include_local)
+    if scoped is not None:
+        query += f" AND {scoped}"
+        params.extend(scope_params)
+    for row in conn.execute(query + " ORDER BY annotation_id", tuple(params)):
         entry = dict(row) | {"enabled": enabled.get(row["annotation_id"], True), "source": "manual"}
         rows[entry["track_key"]].append(entry)
     return rows
 
 
-def annotations(conn, key, *, scene=None) -> list[dict]:
+def annotations(conn, key, *, scene=None, server_key="") -> list[dict]:
     """List active and disabled annotations for this track and its aliases."""
     scene = canonical_scene(scene) if scene is not None else None
+    scope = server_key or ""
     with transaction(conn, write=False):
-        track = _resolve_track(conn, key)
-        rows = _annotation_rows(conn, datetime.now(UTC))
+        track = _resolve_track(conn, key, server_key=scope or None)
+        rows = _annotation_rows(conn, datetime.now(UTC), server_key=scope)
     entries = [
         entry for alias in _keys(track) for entry in rows[alias]
         if scene is None or scene == entry["scene"]
@@ -332,14 +429,15 @@ def annotations(conn, key, *, scene=None) -> list[dict]:
     return sorted(entries, key=lambda entry: entry["annotation_id"])
 
 
-def set_annotation_enabled(conn, key, annotation_id, *, enabled) -> dict:
+def set_annotation_enabled(conn, key, annotation_id, *, enabled, server_key="") -> dict:
     """Enable or disable one annotation without discarding its provenance."""
     if type(annotation_id) is not int or not 1 <= annotation_id <= 2**63 - 1 or type(enabled) is not bool:
         raise ValueError("需要有效的标注编号和启用状态")
+    scope = server_key or ""
     with transaction(conn):
-        track = _resolve_track(conn, key)
+        track = _resolve_track(conn, key, server_key=scope or None)
         now = datetime.now(UTC)
-        rows = _annotation_rows(conn, now)
+        rows = _annotation_rows(conn, now, server_key=scope)
         entry = next((
             entry for alias in _keys(track) for entry in rows[alias]
             if entry["annotation_id"] == annotation_id
@@ -369,6 +467,18 @@ def _signals(conn, tracks):
     }
 
 
+def _evidence_server(conn, track_servers, server_key):
+    if server_key is not None:
+        return server_key
+    if len(track_servers) == 1:
+        return next(iter(track_servers))
+    if _table_exists(conn, "telemetry_session"):
+        rows = conn.execute("SELECT DISTINCT server_key FROM telemetry_session LIMIT 2").fetchall()
+        if len(rows) == 1:
+            return rows[0]["server_key"]
+    return ""
+
+
 @dataclass
 class Evidence:
     track: dict
@@ -390,13 +500,18 @@ class Evidence:
     liked: bool
     classification: list[dict]
     audio: dict | None
+    telemetry: dict = field(default_factory=dict)
+    collections: tuple[str, ...] = ()
+    feedback_history_count: int = 0
+    quick_skip_times: tuple[datetime, ...] = ()
 
     @property
     def label_tags(self):
         return {normalize(row["tag"]) for row in self.classification}
 
     @classmethod
-    def collect(cls, track, signals, feedback_rows, annotation_rows, spec, now, suggested, audio):
+    def collect(cls, track, signals, feedback_rows, annotation_rows, spec, now, suggested, audio,
+                *, tel, collection_names, history_counts):
         aliases = _keys(track)
         scopes = {"", spec.scene}
         feature_scopes = set(spec.energy_sequence)
@@ -424,7 +539,10 @@ class Evidence:
         history = track["memberships"]["history"]
         signal = signals.get(track["server_key"], {}).get(track["nav_id"], {})
         listening_seen = _timestamp(signal.get("last_seen"))
-        last_played = max(filter(None, (_timestamp(track["last_played"]), listening_seen)), default=None)
+        last_played = max(filter(None, (
+            _timestamp(track["last_played"]), listening_seen, _timestamp(tel.get("last_played")),
+        )), default=None)
+        online_plays = max(track["play_count"] or 0, signal.get("plays") or 0, tel.get("online_plays") or 0)
         active_preference = feedback.get(("", "preference"))
         liked = (
             active_preference["action"] == "like" if active_preference
@@ -439,12 +557,17 @@ class Evidence:
             | {("标签", value) for value in tags},
             annotations, [row for row in active if row["scene"] in scopes],
             [row for row in active if row["scene"] in feature_scopes], last_played,
-            max(track["play_count"] or 0, signal.get("plays") or 0),
+            online_plays + (tel.get("offline_plays") or 0),
             signal.get("early_stops") or 0,
             tuple(_timestamp(t) for t in signal.get("early_stop_times", ())),
             min((_timestamp(row["snapshot_at"]) for row in history), default=None),
             bool(track["nav_id"] and not track["missing"]), liked,
-            organize.labels(track, annotations, suggested, metrics), metrics,
+            organize.labels(track, annotations, suggested, metrics, user_collections=collection_names), metrics,
+            telemetry=tel, collections=collection_names,
+            feedback_history_count=sum(history_counts.get(key, 0) for key in aliases),
+            quick_skip_times=tuple(
+                stamp for value in tel.get("quick_skip_times", ()) if (stamp := _timestamp(value)) is not None
+            ),
         )
 
 
@@ -506,7 +629,7 @@ def _age_days(stamp, now):
     return max(0.0, (now - stamp).total_seconds() / 86400)
 
 
-def _score(item, spec, playlists, profile, now):
+def _score(item, spec, playlists, profile, now, current_bucket):
     track = item.track
     score = 0.0
     reasons = []
@@ -578,6 +701,28 @@ def _score(item, spec, playlists, profile, now):
                   if stamp is not None and now - timedelta(days=14) < stamp <= now)
     if penalty:
         add(-penalty, "近期监听有早停信号，降低重复推荐")
+    tel = item.telemetry
+    if tel:
+        engagement = min(1.2, tel["replays"] * 0.45 + tel["seek_backs"] * 0.3)
+        if tel["completion_rate"] is not None and tel["completion_rate"] >= 0.85 and tel["sessions"] >= 2:
+            engagement += 0.45
+        if tel["lyrics_views"] >= 2:
+            engagement += 0.2
+        if engagement:
+            weight = 0.25 if spec.mode in {"discover", "old"} else 1.0
+            add(min(1.5, engagement) * weight, "收听投入度高（完播、重播、回听或查看歌词）")
+        skip_penalty = sum((14 - _age_days(stamp, now)) / 18 for stamp in item.quick_skip_times
+                           if now - timedelta(days=14) < stamp <= now)
+        if skip_penalty:
+            add(-skip_penalty, "近期主动快速切歌，暂时降低推荐")
+        time_buckets = tel["time_buckets"]
+        total_plays = sum(time_buckets.values())
+        bucket_plays = time_buckets.get(current_bucket, 0)
+        if total_plays >= 3 and bucket_plays >= 2 and bucket_plays * 2 >= total_plays:
+            bucket_name = {
+                "morning": "上午", "afternoon": "午后", "evening": "傍晚", "late_night": "深夜",
+            }[current_bucket]
+            add(0.6, f"常在当前时段收听（{bucket_name}）")
     if item.last_played is None and spec.mode == "discover":
         if item.plays == 0:
             add(1.65, "探索候选 · 曲库中没有播放记录")
@@ -601,6 +746,10 @@ def _score(item, spec, playlists, profile, now):
             scene_evidence = True
         elif suggestion := _soft_scene(item, spec.scene):
             add(*suggestion)
+            scene_evidence = True
+        scene_plays = tel.get("scene_plays", {}).get(spec.scene, 0)
+        if scene_plays >= 2 and not _blocked(item, spec.scene):
+            add(min(2.4, 0.8 * scene_plays), f"曾在该场景有效收听 {scene_plays} 次")
             scene_evidence = True
         if not scene_evidence:
             reasons.append("场景适配未知")
@@ -631,8 +780,11 @@ def _score(item, spec, playlists, profile, now):
 
 
 def _soft_scene(item, scene):
-    weights = {"playlist_current": 1.6, "playlist_history": 1.0, "ai": 1.0}
-    sources = {"playlist_current": "当前 QQ 歌单分类", "playlist_history": "历史 QQ 歌单分类", "ai": "AI 建议"}
+    weights = {"playlist_current": 1.6, "playlist_history": 1.0, "collection": 1.6, "ai": 1.0}
+    sources = {
+        "playlist_current": "当前 QQ 歌单分类", "playlist_history": "历史 QQ 歌单分类",
+        "collection": "个人收藏集分类", "ai": "AI 建议",
+    }
     return max(
         ((weights[row["source"]] * row["confidence"], f"{sources[row['source']]} · {row['tag']}，可能适合")
          for row in item.classification if row["source"] in weights
@@ -713,32 +865,51 @@ def _select(candidates, evidence, cues, spec):
     return selected, total, phase_evidence
 
 
-def collect_evidence(conn, tracks, spec, now):
+def collect_evidence(conn, tracks, spec, now, *, server_key=None, include_local=None):
+    if include_local is None:
+        include_local = server_key is None
+    track_servers = {track["server_key"] for track in tracks if track["server_key"] is not None}
+    server_key = _evidence_server(conn, track_servers, server_key)
     signals = _signals(conn, tracks)
-    feedback_rows = _feedback_rows(conn)
-    annotation_rows = _annotation_rows(conn, now)
+    telemetry_signals = {
+        server: telemetry.signals(conn, server) for server in (track_servers | {server_key}) if server
+    }
+    user_collections = collections.track_memberships(conn, tracks, server_key=server_key)
+    history_counts = feedback_history_counts(conn, server_key=server_key)
+    feedback_rows = _feedback_rows(conn, server_key=server_key, include_local=include_local)
+    annotation_rows = _annotation_rows(conn, now, server_key=server_key, include_local=include_local)
     suggested = organize.suggestions(conn)
     audio = audio_features.cached(conn)
     return {
-        track["key"]: Evidence.collect(track, signals, feedback_rows, annotation_rows, spec, now, suggested, audio)
+        track["key"]: Evidence.collect(
+            track, signals, feedback_rows, annotation_rows, spec, now, suggested, audio,
+            tel=telemetry_signals.get(track["server_key"] or server_key, {}).get(track["key"], {}),
+            collection_names=tuple(row["name"] for row in user_collections.get(track["key"], ())),
+            history_counts=history_counts,
+        )
         for track in tracks
     }
 
 
-def generate(conn, spec, *, now=None, tracks=None) -> dict:
+def generate(conn, spec, *, now=None, tracks=None, server_key=None, include_local=None) -> dict:
     """Apply rules, rank recordings with local evidence, and explain the results."""
     spec = MixSpec.validate(spec)
-    now = datetime.now(UTC) if now is None else _timestamp(now)
+    local_now = datetime.now().astimezone() if now is None else now
+    now = _timestamp(local_now)
     if now is None:
         raise ValueError("now 需要有效的 ISO 8601 时间")
+    local_hour = (datetime.fromisoformat(local_now) if isinstance(local_now, str) else local_now).hour
+    current_bucket = telemetry.time_bucket(local_hour) if spec.mode != "random" else None
     with transaction(conn, write=False):
         if tracks is None:
-            tracks = catalog.tracks(conn)
+            tracks = catalog.tracks(conn, server_key=server_key)
         filter_year = spec.year_from is not None or spec.year_to is not None
         if filter_year and not any(track["year"] is not None for track in tracks):
             raise ValueError(NO_RECORDING_YEARS)
         playlists = _resolve_playlists(conn, spec)
-        evidence = collect_evidence(conn, tracks, spec, now)
+        evidence = collect_evidence(
+            conn, tracks, spec, now, server_key=server_key, include_local=include_local,
+        )
     profile = _profile(evidence.values(), spec.scene)
     rotating = spec.mode in {"discover", "old", "random"}
     seed = spec.seed or (now.date().isoformat() if rotating else "")
@@ -763,7 +934,7 @@ def generate(conn, spec, *, now=None, tracks=None) -> dict:
             if (spec.year_from is not None and year < spec.year_from
                     or spec.year_to is not None and year > spec.year_to):
                 continue
-        score, reasons, scene_evidence = _score(item, spec, playlists, profile, now)
+        score, reasons, scene_evidence = _score(item, spec, playlists, profile, now, current_bucket)
         tie_break = _rotation(seed, track["key"]) if seed else 0.0
         if spec.mode == "random":
             score += 8 * tie_break
@@ -873,7 +1044,7 @@ def _mix_command(args, conn):
         spec["playable_only"] = True
     if args.limit is not None:
         spec["limit"] = args.limit
-    result = generate(conn, spec, tracks=tracks)
+    result = generate(conn, spec, tracks=tracks, server_key=args.server_key)
     if args.save is not None:
         result["saved"] = save(conn, args.save, result["spec"])["name"]
     return result
@@ -896,12 +1067,15 @@ def _render_mix(result):
 
 
 def _annotation_command(args, conn):
+    server_key = args.server_key
     if args.enable is not None or args.disable is not None:
         if args.tag or args.note or args.scene:
             raise ValueError("启用或停用标注只需曲目标识和标注编号")
         enabled = args.enable is not None
-        return set_annotation_enabled(conn, args.key, args.enable if enabled else args.disable, enabled=enabled)
-    return annotate(conn, args.key, tags=args.tag, scene=args.scene, note=args.note)
+        return set_annotation_enabled(
+            conn, args.key, args.enable if enabled else args.disable, enabled=enabled, server_key=server_key,
+        )
+    return annotate(conn, args.key, tags=args.tag, scene=args.scene, note=args.note, server_key=server_key)
 
 
 def _render_annotation(result):
@@ -944,12 +1118,15 @@ def register(subparsers) -> None:
     command(commands, "show", "查看规则", lambda args, conn: load(conn, args.name),
             lambda result: json.dumps(result, ensure_ascii=False, indent=2)).add_argument("name")
     command(commands, "run", "重新选歌", lambda args, conn: generate(
-        conn, load(conn, args.name), tracks=catalog.tracks(conn, server_key=args.server_key),
+        conn, load(conn, args.name), server_key=args.server_key,
     ), _render_mix).add_argument("name")
 
     entry = command(
         subparsers, "feedback", "记录曲目偏好",
-        lambda args, conn: feedback(conn, args.key, args.action, scene=args.scene, note=args.note, days=args.days),
+        lambda args, conn: feedback(
+            conn, args.key, args.action, scene=args.scene, note=args.note, days=args.days,
+            server_key=args.server_key,
+        ),
         lambda result: f"已记录反馈 · {result['key']} · {result['action']}",
     )
     entry.add_argument("key")
@@ -972,7 +1149,8 @@ def register(subparsers) -> None:
 
     annotation_list = command(
         subparsers, "annotations", "列出曲目标注和编号",
-        lambda args, conn: annotations(conn, args.key, scene=args.scene), _render_annotations,
+        lambda args, conn: annotations(conn, args.key, scene=args.scene, server_key=args.server_key),
+        _render_annotations,
     )
     annotation_list.add_argument("key")
     annotation_list.add_argument("--scene")

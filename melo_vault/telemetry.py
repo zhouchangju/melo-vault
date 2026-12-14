@@ -18,7 +18,7 @@ TIME_BUCKETS = ("morning", "afternoon", "evening", "late_night")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS telemetry_session (
-    event_id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL,
     server_key TEXT NOT NULL,
     track_key TEXT NOT NULL,
     nav_id TEXT,
@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS telemetry_session (
     lyrics_opened INTEGER NOT NULL DEFAULT 0 CHECK (lyrics_opened IN (0, 1)),
     local_hour INTEGER CHECK (local_hour IS NULL OR local_hour BETWEEN 0 AND 23),
     local_weekday INTEGER CHECK (local_weekday IS NULL OR local_weekday BETWEEN 0 AND 6),
-    recorded_at TEXT NOT NULL
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (server_key, event_id)
 )
 """
 _FIELDS = (
@@ -99,7 +100,7 @@ def _event(payload):
         raise ValueError("曲目标识需要 qq: 或 nav: 前缀")
     nav_id = payload.get("nav_id")
     if nav_id is not None:
-        nav_id = require_text(nav_id, "Navidrome 曲目标识")
+        nav_id = require_text(nav_id, "Navidrome 曲目标识", maximum=512)
     started_at = _timestamp(payload.get("started_at"))
     ended_at = _timestamp(payload.get("ended_at"))
     if ended_at < started_at:
@@ -152,6 +153,27 @@ def _matches_nav_id(conn, server_key, track, nav_id):
     return nav_id == track.get("nav_id")
 
 
+def _create_table(conn):
+    legacy = any(
+        row["name"] == "event_id" and row["pk"] == 1
+        for row in conn.execute("PRAGMA table_info(telemetry_session)")
+    )
+    if legacy:
+        conn.execute("ALTER TABLE telemetry_session RENAME TO telemetry_session_legacy")
+    conn.execute(_SCHEMA)
+    if legacy:
+        columns = f"{_COLUMNS}, server_key, nav_id, recorded_at"
+        conn.execute(f"INSERT INTO telemetry_session ({columns}) SELECT {columns} FROM telemetry_session_legacy")
+        conn.execute("DROP TABLE telemetry_session_legacy")
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS telemetry_session_server_track
+        ON telemetry_session (server_key, track_key, ended_at)
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS telemetry_session_server_time ON telemetry_session (server_key, ended_at)
+    """)
+
+
 def record_batch(conn, server_key: str, events: Sequence[dict], *, resolve_track=None) -> dict:
     """Ingest at most 50 sessions. A supplied resolver returns an account-scoped catalog row or None."""
     server_key = require_text(server_key, "账号标识", maximum=128)
@@ -164,14 +186,7 @@ def record_batch(conn, server_key: str, events: Sequence[dict], *, resolve_track
         batch = [_event(payload) for payload in events]
         if resolve_track is None:
             resolve_track = catalog.recording_aliases(conn, catalog.account_recordings(conn, server_key)).get
-        conn.execute(_SCHEMA)
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS telemetry_session_server_track
-            ON telemetry_session (server_key, track_key, ended_at)
-        """)
-        conn.execute("""
-            CREATE INDEX IF NOT EXISTS telemetry_session_server_time ON telemetry_session (server_key, ended_at)
-        """)
+        _create_table(conn)
         recorded_at = datetime.now(UTC).isoformat()
         for event in batch:
             track = resolve_track(event["track_key"])
@@ -186,7 +201,7 @@ def record_batch(conn, server_key: str, events: Sequence[dict], *, resolve_track
             row = conn.execute(f"""
                 INSERT INTO telemetry_session ({_COLUMNS}, server_key, nav_id, recorded_at)
                 VALUES ({", ".join("?" for _ in _FIELDS)}, ?, ?, ?)
-                ON CONFLICT(event_id) DO NOTHING
+                ON CONFLICT(server_key, event_id) DO NOTHING
             """, (
                 *(event[name] for name in _FIELDS), server_key,
                 event["nav_id"] or track.get("nav_id"), recorded_at,

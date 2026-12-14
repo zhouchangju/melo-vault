@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
-from melo_vault import catalog, db, mixes, navidrome
+from melo_vault import catalog, collections, db, mixes, navidrome
 from tests.test_browser_playback import BrowserFixture, wait_for
 from tests.test_catalog import snapshot, song
 from tests.test_relay import Upstream
@@ -56,6 +56,47 @@ class GlassPlayerTest(BrowserFixture):
                 yield started
             finally:
                 release.set()
+
+    def test_large_collection_plays_all_and_loads_a_shuffled_window_for_a_late_track(self):
+        from playwright.sync_api import expect
+
+        server_key = self.client.server_key
+        with closing(db.connect(self.home)) as conn, db.transaction(conn):
+            catalog.sync_tracks(conn, server_key, [
+                {"id": str(index), "title": f"Collection track {index:03}", "duration": 90}
+                for index in range(100, 505)
+            ])
+            folder = collections.create(conn, "Large collection", server_key=server_key)
+            tracks = sorted(catalog.tracks(conn, server_key=server_key), key=lambda track: int(track["nav_id"]))
+            conn.executemany("INSERT INTO user_collection_item VALUES (?, ?, ?, '')", (
+                (folder["collection_id"], track["key"], f"2026-12-08T12:{index // 60:02}:{index % 60:02}Z")
+                for index, track in enumerate(tracks)
+            ))
+
+        page = self.page(self.chromium, "Desktop Chrome", tracks=100, service_workers="block")
+        page.click("#mine")
+        page.locator('#mine-tabs [data-view="collections"]').click()
+        page.get_by_role("button", name="Large collection 505 首").click()
+        expect(page.locator("#mine-tracks .result")).to_have_count(505)
+
+        def load(play):
+            with page.expect_response(lambda response: response.url.endswith("/api/transport")
+                                      and response.request.post_data_json.get("action") == "load") as response:
+                play()
+            self.assertEqual(response.value.status, 200, response.value.text())
+            payload = response.value.request.post_data_json
+            self.assertEqual(len(payload["keys"]), 500)
+            return payload
+
+        first = load(lambda: page.click("#play-all"))
+        self.assertEqual(first["keys"][first["index"]], tracks[0]["key"])
+        self.playing(page)
+        page.click("#shuffle")
+        expect(page.locator("#shuffle")).to_have_attribute("aria-pressed", "true")
+        last = load(page.get_by_role("button", name="播放 Collection track 504").click)
+        self.assertEqual(last["keys"][last["index"]], tracks[-1]["key"])
+        self.assertEqual(last["source_order"], [track["key"] for track in tracks[-500:]])
+        expect(page.locator("#disc-title")).to_have_text("Collection track 504")
 
     def test_record_follows_local_audio_and_engraves_the_displayed_track(self):
         from playwright.sync_api import expect

@@ -10,11 +10,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Player session storage and the `melo listening sessions` and `melo listening profile` commands.
 - Private collections with the `melo collection` command, plus append-only mix feedback history.
+- Mixes use completion, replay, quick skips, scene, and time of day as ranking evidence. AI curation context includes session summaries, collection names, and feedback counts.
+- Collection names such as 写代码 and 粤语 contribute to track classification. Activity labels also inform scene ranking.
 - The companion search box now finds partial song titles, artist names and albums across the signed-in library. Combine terms with spaces, or enter a smart request to generate a mix.
 
 ### Fixed
 
 - Online playback tolerates slow browser reads and resumes interrupted audio streams. If the player has to retry the track, it starts from the last playback position.
+- Keep collections and feedback history scoped to the active account. Collection counts reflect the recordings shown.
+- Verify the live recording before syncing a like to Navidrome. Local feedback still saves when verification fails.
+- Keep valid offline sessions moving past rejected events. Deduplicate event IDs per account and retain immediate track switches after playback starts.
+- Start playback from any track in a large collection and include QQ-only listening sessions from the active account in mix evidence.
 - The player retries the same recording after a premature end. It keeps the verified audio ready if the browser requires a tap and cancels stale playback attempts on handoff.
 - Compatible iPhones and iPads can recover MP3 playback using temporary PCM audio decoded on the device. Cached files keep their original quality.
 

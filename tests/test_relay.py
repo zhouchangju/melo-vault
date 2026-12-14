@@ -75,7 +75,7 @@ def _private(path, contents):
     path.write_text(contents, encoding="utf-8")
 
 
-def _feedback(conn, key, action, *, scene, note, days):
+def _feedback(conn, key, action, *, scene, note, days, server_key):
     with db.transaction(conn):
         conn.execute("CREATE TABLE IF NOT EXISTS fixture_feedback (key, action, scene, note, days)")
         conn.execute("INSERT INTO fixture_feedback VALUES (?, ?, ?, ?, ?)", (key, action, scene, note, days))
@@ -131,7 +131,7 @@ class RelayTest(unittest.TestCase):
             raise ValueError(_BACKEND_PASSWORD)
         self.syncs.append(client.username)
 
-    def _generate(self, conn, spec, *, tracks):
+    def _generate(self, conn, spec, *, tracks, server_key):
         self.specs.append(spec)
         return {
             "spec": spec,
