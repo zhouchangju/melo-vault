@@ -401,7 +401,7 @@ def sync_tracks(
             updates.pop(nav_id, None)
         for row in updates.values():
             previous = known.get(row["nav_id"])
-            nav_key = previous["nav_key"] if previous else "nav:" + _digest(_json([server_key, row["nav_id"]]))
+            nav_key = previous["nav_key"] if previous else _nav_key(server_key, row["nav_id"])
             update_year = "year" in row
             year = row.pop("year", None)
             if previous is not None and not update_year:
@@ -788,6 +788,39 @@ def tracks(conn: sqlite3.Connection, *, server_key: str | None = None) -> list[d
                 "memberships": {"current": [], "history": []},
             } | _nav_details(row, recycled, years))
     return records
+
+
+def _nav_key(server_key, nav_id):
+    return "nav:" + _digest(_json([server_key, nav_id]))
+
+
+def account_recordings(conn, server_key):
+    """Include QQ-only recordings and recordings owned by this Navidrome account."""
+    with transaction(conn, write=False):
+        foreign_mids = {row["mid"] for row in conn.execute(f"""
+            SELECT mid FROM match_pair JOIN nav_track USING (nav_key)
+            WHERE {_ACTIVE_SQL} AND server_key != ?
+        """, (server_key,))}
+        return [row for row in tracks(conn, server_key=server_key) if row["qq_mid"] not in foreign_mids]
+
+
+def recording_aliases(conn, recordings):
+    """Index stable recording keys and verified historical keys for the supplied catalog rows."""
+    aliases = {}
+    by_nav = {}
+    for track in recordings:
+        aliases[track["key"]] = track
+        if nav_key := track.get("nav_key"):
+            by_nav[nav_key] = aliases[nav_key] = track
+    if by_nav and conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'nav_id_history'"
+    ).fetchone():
+        for row in conn.execute(
+            "SELECT server_key, nav_id, nav_key FROM nav_id_history WHERE recycled = 0"
+        ):
+            if (track := by_nav.get(row["nav_key"])) is not None:
+                aliases.setdefault(_nav_key(row["server_key"], row["nav_id"]), track)
+    return aliases
 
 
 def _versions(row) -> dict:

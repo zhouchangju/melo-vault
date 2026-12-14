@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Player session storage and the `melo listening sessions` and `melo listening profile` commands.
+- Private collections with the `melo collection` command, plus append-only mix feedback history.
 - The companion search box now finds partial song titles, artist names and albums across the signed-in library. Combine terms with spaces, or enter a smart request to generate a mix.
 
 ### Fixed

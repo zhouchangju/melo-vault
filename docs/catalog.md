@@ -58,3 +58,18 @@ A membership has `playlist_id`, `name`, `snapshot_id`, and `snapshot_at` as stri
 Future CLI modules can expose `register(subparsers) -> None`. Register a command with `parser.set_defaults(handler=handler)`. Each `handler(args, conn)` returns a JSON-serializable value. Register `renderer=renderer` on the same parser if the command has a human-readable view. The renderer receives the returned value and returns a string. The root opens and closes the connection.
 
 Run the synthetic regression suite with `python3 -m unittest discover -v`.
+
+## Private collections
+
+Use `melo collection list` to see your collections. The commands accept a collection name or ID. Name lookup folds case, Unicode width, and repeated spaces.
+
+```sh
+melo collection create '夜间' --description '晚上常听'
+melo collection add '夜间' qq:example --note '适合睡前'
+melo collection show '夜间'
+melo collection rename '夜间' '睡前'
+melo collection remove '睡前' qq:example
+melo collection delete '睡前'
+```
+
+Adding a recording through another catalog alias updates its note and keeps its original addition time. Deleting a collection removes its membership records. Use the global `--json` flag before `collection` for machine-readable output.

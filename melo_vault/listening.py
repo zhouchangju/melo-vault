@@ -8,8 +8,8 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import db, navidrome
-from .nav_transport import clean_text, username_key
+from . import db, navidrome, telemetry
+from .nav_transport import clean_text, configured_account, username_key
 
 _STORAGE = Path("runtime/data/plugins/melo-listening/storage")
 _KINDS = {"now_playing", "scrobble", "playback_report"}
@@ -294,6 +294,20 @@ def _import_command(args, conn):
     return ingest(conn, args.home, client.server_key, client.username)
 
 
+def _telemetry_account(args):
+    account = configured_account(args.home)
+    if account is None:
+        raise ValueError("请先配置 Navidrome 账号")
+    return account.server_key
+
+
+def _render_sessions(rows):
+    return "\n".join(
+        f"{row['ended_at']}  {row['track_key']}  收听 {row['listened_ms']} 毫秒"
+        for row in rows
+    ) or "暂无播放会话"
+
+
 def register(subparsers) -> None:
     group = subparsers.add_parser("listening", help="导入和查看 Navidrome 播放记录")
     commands = group.add_subparsers(required=True)
@@ -311,5 +325,18 @@ def register(subparsers) -> None:
         renderer=lambda result: (
             f"{result['events']} 条记录，{result['tracks']} 首曲目，"
             f"{result['plays']} 次播放，{result['early_stops']} 次早停"
+        ),
+    )
+    sessions = commands.add_parser("sessions", help="查看最近的播放器会话")
+    sessions.add_argument("--limit", type=int, default=50, help="显示最近多少条会话")
+    sessions.set_defaults(
+        handler=lambda args, conn: telemetry.recent_sessions(conn, _telemetry_account(args), limit=args.limit),
+        renderer=_render_sessions,
+    )
+    commands.add_parser("profile", help="汇总播放器会话与收听习惯").set_defaults(
+        handler=lambda args, conn: telemetry.profile(conn, _telemetry_account(args)),
+        renderer=lambda row: (
+            f"{row['sessions']} 条会话，{row['tracks']} 首曲目，{row['plays']} 次播放"
+            f"（离线 {row['offline_plays']} 次），{row['quick_skips']} 次快速切歌"
         ),
     )

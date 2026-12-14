@@ -32,6 +32,17 @@ Import binds the SQLite listening tables to the configured endpoint and account.
 
 A received scrobble counts as one play, with retries collapsed by track and source timestamp. Navidrome supplies only second-resolution timestamps for scrobbles, so two distinct scrobbles for the same song in the same second also collapse. Playback reports and Navidrome's catalog counters do not add to that total. An explicit stop at a positive position below half the track duration or four minutes, whichever is shorter, contributes one early-stop signal. Pauses and expired sessions are excluded from that count. Only the last three early stops can affect ranking. Each penalty decays over 14 days from that stop. A later play cannot renew an old penalty. A verified change of recording ID retains the listening signals. Recycled IDs are excluded from this transfer. A player that skips reporting, disables scrobbling, or listens offline can leave gaps.
 
+## Player sessions
+
+```sh
+melo listening sessions --limit 20
+melo --json listening profile
+```
+
+These commands read sessions for the configured Navidrome account. Session ingestion uses `telemetry.record_batch`, which accepts up to 50 events at a time. The event ID makes a retry idempotent. A missing recording counts as skipped. An invalid event rejects the batch. The session list omits audio paths and upstream IDs.
+
+A completed session counts as a play. Otherwise, it needs half the track duration or four minutes, whichever is shorter. A session with unknown duration needs 30 seconds. The profile counts online and offline plays and groups plays by the local hour and scene supplied with each session. Its average completion rate includes every session with a known positive duration.
+
 ## Verify with synthetic audio
 
 Run from the repository root. The live test starts Navidrome v0.65.0 on loopback with a generated config and disposable database, users, and audio. It loads the actual package and invokes OpenSubsonic playback reports. It checks all playback event types, excludes an ungranted account, and imports the resulting log twice.

@@ -194,6 +194,7 @@ def register(subparsers) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     from . import (
+        collections,
         flow,
         listening,
         lyric_align,
@@ -211,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--json", action="store_true", help="以 JSON 输出")
         commands = parser.add_subparsers(dest="command", required=True)
         register(commands)
-        for module in (navidrome, mixes, listening, runtime, flow, relay, organize):
+        for module in (navidrome, mixes, listening, runtime, flow, relay, organize, collections):
             module.register(commands)
         lyrics = commands.add_parser("lyrics", help="抓取、检查或对齐本地歌词")
         lyrics_commands = lyrics.add_subparsers(required=True)

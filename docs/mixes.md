@@ -124,3 +124,7 @@ melo annotate qq:DEMO --enable 1
 排序参考当前喜欢归属、星标、评分，以及其他偏好曲目的歌手、流派和标签。场景内的 `fit` 可以提高同场景相似候选的排序。场景线索不足时，结果标明未知。推荐会分散重复歌手。探索更关注少听或缺少播放记录的曲目。重温偏向较早的 QQ 收藏，收藏时间来自快照。读取 Navidrome 和可用的监听信号时取较大的播放计数和最新时间。近期早停只短期降序。
 
 生成和保存均接受上表的 JSON 字典。用 `mixes.annotate(conn, key, tags=[…], scene="", note="")` 保存标签，`mixes.annotations(conn, key)` 读取编号，`mixes.set_annotation_enabled(conn, key, annotation_id, enabled=False)` 停用标注。其他 Python 入口见 [integration.md](integration.md)。
+
+## 反馈历史
+
+`mixes.feedback_history(conn, key=None, limit=100)` 按时间倒序读取反馈变更，包括曲目标识、场景、动作、启用状态、备注、记录时间和可选的到期时间。`mixes.feedback_history_counts(conn)` 按存储的曲目标识统计变更次数。未改变状态的请求不追加记录。

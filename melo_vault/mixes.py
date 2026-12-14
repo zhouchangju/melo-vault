@@ -148,8 +148,9 @@ def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, t
             )
         """)
         condition = f"track_key IN ({placeholders}) AND scene = ?"
+        target = track["nav_key"] if scoped_track and track["nav_key"] else track["key"]
         if action == "reset":
-            conn.execute(f"DELETE FROM mix_feedback WHERE {condition}", (*aliases, scene))
+            changed = conn.execute(f"DELETE FROM mix_feedback WHERE {condition}", (*aliases, scene)).rowcount
         else:
             slot = _ACTION_SLOT[action]
             condition += " AND slot = ?"
@@ -160,20 +161,66 @@ def feedback(conn, key, action, *, scene="", note="", days=None, enabled=None, t
                 selected = current is not None and current["action"] == action
                 if selected == enabled:
                     return {"ok": True, "removed": False}
-            conn.execute(f"DELETE FROM mix_feedback WHERE {condition}", params)
-            if enabled is False:
-                return {"ok": True, "removed": True}
-            target = track["nav_key"] if scoped_track and track["nav_key"] else track["key"]
+            changed = conn.execute(f"DELETE FROM mix_feedback WHERE {condition}", params).rowcount
+            if enabled is not False:
+                conn.execute("""
+                    INSERT INTO mix_feedback (track_key, scene, slot, action, note, recorded_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (target, scene, slot, action, note, now.isoformat(), expires))
+                changed = True
+        if changed:
             conn.execute("""
-                INSERT INTO mix_feedback (track_key, scene, slot, action, note, recorded_at, expires_at)
+                CREATE TABLE IF NOT EXISTS mix_feedback_history (
+                    event_id INTEGER PRIMARY KEY,
+                    track_key TEXT NOT NULL,
+                    scene TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                    note TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    expires_at TEXT
+                )
+            """)
+            active = enabled is not False and action != "reset"
+            conn.execute("""
+                INSERT INTO mix_feedback_history (track_key, scene, action, enabled, note, recorded_at, expires_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (target, scene, slot, action, note, now.isoformat(), expires))
+            """, (target, scene, action, active, note, now.isoformat(), expires if active else None))
+    if enabled is False:
+        return {"ok": True, "removed": True}
     if enabled is True:
         return {"ok": True, "removed": False}
     return {
         "ok": True, "key": track["key"], "action": action,
         "scene": scene, "expires_at": expires,
     }
+
+
+def feedback_history(conn, key=None, *, limit=100) -> list[dict]:
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError("反馈历史条数必须在 1 到 1000 之间")
+    with transaction(conn, write=False):
+        if not _table_exists(conn, "mix_feedback_history"):
+            return []
+        query = "SELECT * FROM mix_feedback_history"
+        params = ()
+        if key is not None:
+            key = require_text(key, "曲目标识")
+            aliases = catalog.recording_aliases(conn, catalog.tracks(conn))
+            track = aliases.get(key)
+            if track is None:
+                track = next((row for row in aliases.values() if row["qq_mid"] == key), None)
+            matching = tuple(alias for alias, row in aliases.items() if row is track) if track else (key,)
+            query += f" WHERE track_key IN ({', '.join('?' for _ in matching)})"
+            params = matching
+        rows = conn.execute(query + " ORDER BY event_id DESC LIMIT ?", (*params, limit))
+        return [dict(row) | {"enabled": bool(row["enabled"])} for row in rows]
+
+
+def feedback_history_counts(conn) -> dict[str, int]:
+    if not _table_exists(conn, "mix_feedback_history"):
+        return {}
+    return dict(conn.execute("SELECT track_key, COUNT(*) FROM mix_feedback_history GROUP BY track_key"))
 
 
 def annotate(conn, key, *, tags=None, scene="", note="") -> dict:
